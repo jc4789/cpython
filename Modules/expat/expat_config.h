@@ -6,6 +6,9 @@
 #define EXPAT_CONFIG_H 1
 
 #include <pyconfig.h>
+#ifdef __nocturne__
+#include "nocturne_defs.h"
+#endif
 #ifdef WORDS_BIGENDIAN
 #define BYTEORDER 4321
 #else

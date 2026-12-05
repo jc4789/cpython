@@ -198,7 +198,8 @@ elif sys.platform == 'nocturne':
         def detach(self):
             '''Get the handle.  This should only be called once.'''
             if not self._carried:
-                return self._handle
+                import _nocturne as nocturne
+                return nocturne._inherited_handle(self._handle)
             incoming = getattr(_carried, 'incoming', ())
             if self._handle >= len(incoming) or incoming[self._handle] is None:
                 raise RuntimeError('a handle travels only with a channel '

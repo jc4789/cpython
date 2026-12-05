@@ -1,15 +1,16 @@
-/* Nocturne の拡張モジュールの宣言（ports/cpython/README.md の「拡張モジュール」）。
+/* Nocturne の拡張モジュール宣言。
 
-   拡張モジュールのイメージは、どれか一つの翻訳単位でこの見出しを取り込む：イメージは、読み込む側
-   （Python/dynload_nocturne.c）が名指す契約 _Py_NOCTURNE_EXTENSION_PROVIDER を提供する。モジュールの関数
-   （PyModExport_<名> か PyInit_<名>）は、nos-link のエクスポートの一覧（--exports）に
-   「python.extension PyInit_<名>」の行で書く。C の API は python.NOS をリンクの入力にして結ぶ。 */
+   拡張モジュールは真の .NLIB ライブラリーとして構築し、モジュールの入口関数
+   （PyModExport_<名> または PyInit_<名>）に PyMODEXPORT_FUNC / PyMODINIT_FUNC
+   （[[nocturne::export]]）を付けてエクスポートする。読み込みは n_library_load と
+   n_image_symbol で行う（Python/dynload_nocturne.c）。 */
 #ifndef Py_NOCTURNE_PYEXTENSION_H
 #define Py_NOCTURNE_PYEXTENSION_H
 
 #include "pyconfig.h"
-#include <nos.h>
 
-NOS_PROVIDE(_Py_NOCTURNE_EXTENSION_PROVIDER, _Py_NOCTURNE_EXTENSION_MAJOR, _Py_NOCTURNE_EXTENSION_MINOR, 0);
+#ifndef PY_NOCTURNE_EXTENSION_EXPORT
+#define PY_NOCTURNE_EXTENSION_EXPORT [[nocturne::export]]
+#endif
 
 #endif /* Py_NOCTURNE_PYEXTENSION_H */

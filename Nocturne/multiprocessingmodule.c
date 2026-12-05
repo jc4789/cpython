@@ -1,32 +1,26 @@
-/* _multiprocessing：Nocturne の上の multiprocessing のネイティブの半分（ports/cpython/README.md）。
-
-   multiprocessing は各プロセスを一つのアプリとして起動し（n_app_launch、Lib/multiprocessing/popen_spawn_nocturne.py）、
-   受け継ぐハンドルを起動の表で渡す（docs/nocturne-native-abi.md §5）。プロセスが分け合うものは系のオブジェクトで作る：
-
-   - SemLock：共有のページ（§7）の上のセマフォの語。acquire は原子の交換で語を下げ、番地の待ちで眠る（共有のページでは
-     アプリをまたいで効く）。release は語を上げ、眠る者を一つ目覚めさせる。子が受け継ぐのはページのハンドル。
-   - Shared：書ける buffer としての共有のページ。multiprocessing.heap のアリーナ（Value、Array、sharedctypes）。
-   - channel_send と channel_receive：Connection のメッセージはチャネルのメッセージ（§4）なので、区切りは系のもの。
-     pickle したオブジェクトが持つハンドルは、本体の前の空のメッセージに一つずつ添えて渡る：本体は添え物を持たず、
-     添え物を持つ空のメッセージは本体でない。
-   - wait：系のイベントキュー（§6）の上の multiprocessing.connection.wait。チャネルか TCP の接続は N_EVENT_RECEIVABLE
-     か N_EVENT_CLOSED を知らせれば、アプリ（Process の sentinel）は N_EVENT_APP_ENDED を知らせれば用意ができている。
-
-   主のスレッドでは Ctrl+C が待ちを終え、Python が SIGINT の handler を走らせ、handler が例外を起こさなければ同じ
-   締め切りまで待ち続ける（PEP 475）。ハンドルは契約のハンドルの番号（int32_t）で持ち、契約の関数へは種類の構造体で
-   渡す。 */
+/* _multiprocessing：Nocturne の上の multiprocessing のネイティブ実装（64 bit ABI）。
+   - SemLock：共有 section（N_TYPE_SECTION）の上の 64 bit 番地待ち（n_wait_on_address / n_wake_address）。
+   - Shared：書ける buffer としての N_TYPE_SECTION。
+   - channel_send / channel_receive：NFrame（_PY_MP_MSG_SCHEMA）+ 添付ハンドルで一括送受信。
+   - wait：completion_queue（N_TYPE_COMPLETION_QUEUE）+ watch 直後の現在状態確認。 */
 #include "Python.h"
-#include "pycore_signal.h"        // _PyOS_NocturneWait()
+#include "pycore_signal.h"        // _PyOS_NocturneWait(), _PyOS_NocturneWaitEvents()
 #include "pycore_time.h"          // _PyTime_FromSecondsObject()
 #include "descriptors.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <nocturne/core/memory.h>
+#include <nocturne/net.h>
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Lib/multiprocessing/synchronize.py の列挙と同じ。 */
 enum { RECURSIVE_MUTEX, SEMAPHORE };
+
+static constexpr struct n_schema _PY_MP_MSG_SCHEMA = {0x4a7e19c38d502b61ull, 0xf20b7c4e61a938d5ull};
+struct mp_msg_payload {
+    struct n_frame_slice data;
+};
 
 typedef struct {
     PyTypeObject *semlock_type;
@@ -46,8 +40,6 @@ raise_result(n_result r)
     return PyErr_SetFromErrno(PyExc_OSError);
 }
 
-/* 秒の timeout（None は無し）からの単調時計の締め切り。0 か、例外つきの -1。負の timeout は、Python 自身の
-   セマフォと待ちと同じく 0。 */
 static int
 deadline_of(PyObject *timeout, uint64_t *deadline)
 {
@@ -63,22 +55,36 @@ deadline_of(PyObject *timeout, uint64_t *deadline)
     return 0;
 }
 
+static n_result
+section_create_memory(uint64_t bytes, n_handle *out)
+{
+    N_FRAME_OF(struct n_section_create) req = {
+        n_frame_head(N_SECTION_CREATE_SCHEMA, sizeof(struct n_section_create), 0),
+        {
+            .kind = N_SECTION_MEMORY,
+            .bytes = bytes,
+            .flags = N_SECTION_COMMIT,
+            .numa = N_NUMA_ANY,
+        },
+    };
+    struct n_frames fr = {&req.head, sizeof req, NULL, 0};
+    return n_object_create(N_TEXT(N_TYPE_SECTION), _Py_nocturne_job(), &fr, out);
+}
+
 /* ---- SemLock ---- */
 
-/* セマフォのあるページ。value がセマフォで、waiters はそれで眠ろうとしているどのアプリのスレッドも数える：release は
-   誰かが眠る時だけ目覚めさせる。どちらも逐次一貫で読み書きする：待つ者は waiters を上げてから value を読み、release は
-   value を上げてから waiters を読むので、どちらかがもう片方を見る。 */
 struct semaphore_page {
-    uint32_t value;
-    uint32_t waiters;
+    _Alignas(8) uint64_t value;
+    _Alignas(8) uint64_t waiters;
 };
 
 typedef struct {
     PyObject_HEAD
-    int32_t handle;                   /* ページの共有のオブジェクト */
+    n_handle handle;
     struct semaphore_page *page;
+    size_t page_bytes;
     unsigned long last_tid;
-    int count;                        /* このプロセスの acquire から release を引いた数 */
+    int count;
     int maxvalue;
     int kind;
 } SemLockObject;
@@ -88,7 +94,7 @@ typedef struct {
 static bool
 semaphore_take(struct semaphore_page *page)
 {
-    uint32_t v = __atomic_load_n(&page->value, __ATOMIC_SEQ_CST);
+    uint64_t v = __atomic_load_n(&page->value, __ATOMIC_SEQ_CST);
     while (v > 0) {
         if (__atomic_compare_exchange_n(&page->value, &v, v - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
             return true;
@@ -97,19 +103,15 @@ semaphore_take(struct semaphore_page *page)
     return false;
 }
 
-/* 語が上がっている間に取らずに去る待つ者は、受けたかもしれない目覚めを次の眠る者へ渡す：答えの無い release を
-   残さない。 */
 static void
 semaphore_pass_on(struct semaphore_page *page)
 {
     if (__atomic_load_n(&page->value, __ATOMIC_SEQ_CST) > 0 &&
         __atomic_load_n(&page->waiters, __ATOMIC_SEQ_CST) > 0) {
-        n_wake_address((size_t)&page->value, 1);
+        n_wake_address(&page->value, 1);
     }
 }
 
-/* 締め切りまでセマフォを取る：1 は取った、0 は締め切り、-1 は例外つき（SIGINT の handler が例外を置いた）。一周ごとに、
-   語を取るか、締め切りで終わるか、release が語を変えるまで眠る。 */
 static int
 semaphore_wait(struct semaphore_page *page, uint64_t deadline)
 {
@@ -121,7 +123,7 @@ semaphore_wait(struct semaphore_page *page, uint64_t deadline)
         }
         int woke;
         Py_BEGIN_ALLOW_THREADS
-        woke = _PyOS_NocturneWait(-1, 0, &page->value, 0, deadline);
+        woke = _PyOS_NocturneWait(0, 0, &page->value, 0, deadline);
         Py_END_ALLOW_THREADS
         __atomic_sub_fetch(&page->waiters, 1, __ATOMIC_SEQ_CST);
         if (woke < 0) {
@@ -189,15 +191,15 @@ semlock_release(PyObject *op, PyObject *Py_UNUSED(ignored))
         }
     }
     struct semaphore_page *page = self->page;
-    uint32_t v = __atomic_load_n(&page->value, __ATOMIC_SEQ_CST);
+    uint64_t v = __atomic_load_n(&page->value, __ATOMIC_SEQ_CST);
     do {
-        if (v >= (uint32_t)self->maxvalue) {
+        if (v >= (uint64_t)self->maxvalue) {
             PyErr_SetString(PyExc_ValueError, "semaphore or lock released too many times");
             return NULL;
         }
     } while (!__atomic_compare_exchange_n(&page->value, &v, v + 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
     if (__atomic_load_n(&page->waiters, __ATOMIC_SEQ_CST) > 0) {
-        n_wake_address((size_t)&page->value, 1);
+        n_wake_address(&page->value, 1);
     }
     --self->count;
     Py_RETURN_NONE;
@@ -236,7 +238,7 @@ semlock_is_mine(PyObject *op, PyObject *Py_UNUSED(ignored))
 static PyObject *
 semlock_get_value(PyObject *op, PyObject *Py_UNUSED(ignored))
 {
-    return PyLong_FromUnsignedLong(__atomic_load_n(&((SemLockObject *)op)->page->value, __ATOMIC_SEQ_CST));
+    return PyLong_FromUnsignedLongLong(__atomic_load_n(&((SemLockObject *)op)->page->value, __ATOMIC_SEQ_CST));
 }
 
 static PyObject *
@@ -245,10 +247,6 @@ semlock_is_zero(PyObject *op, PyObject *Py_UNUSED(ignored))
     return PyBool_FromLong(__atomic_load_n(&((SemLockObject *)op)->page->value, __ATOMIC_SEQ_CST) == 0);
 }
 
-/* A spawned process's objects start with none of the launcher's acquires
-   counted; no app on Nocturne is a copy of another, so there is nothing to
-   rezero. synchronize.py does not call it on Nocturne; it stays for code
-   that calls the SemLock interface. */
 static PyObject *
 semlock_after_fork(PyObject *op, PyObject *Py_UNUSED(ignored))
 {
@@ -256,21 +254,23 @@ semlock_after_fork(PyObject *op, PyObject *Py_UNUSED(ignored))
     Py_RETURN_NONE;
 }
 
-/* handle のページの上の SemLock。ハンドルはそれが持つ。 */
 static PyObject *
-semlock_over(PyTypeObject *type, int32_t handle, int kind, int maxvalue)
+semlock_over(PyTypeObject *type, n_handle handle, int kind, int maxvalue)
 {
-    n_result mapping = n_shared_map((n_shared){handle}, N_PAGE_BYTES, N_MEMORY_ACCESS_READ_WRITE);
-    if (mapping < 0) {
-        return raise_result(mapping);
+    uint64_t page_bytes = n_memory_page_bytes();
+    void *mapping = NULL;
+    n_result r = n_section_map(handle, 0, 0, page_bytes, N_MEMORY_READ | N_MEMORY_WRITE, &mapping);
+    if (r < 0) {
+        return raise_result(r);
     }
     SemLockObject *self = (SemLockObject *)type->tp_alloc(type, 0);
     if (self == NULL) {
-        n_memory_release((size_t)mapping, N_PAGE_BYTES);
+        n_memory_release(0, mapping, page_bytes);
         return NULL;
     }
     self->handle = handle;
-    self->page = (struct semaphore_page *)(size_t)mapping;
+    self->page = (struct semaphore_page *)mapping;
+    self->page_bytes = (size_t)page_bytes;
     self->kind = kind;
     self->maxvalue = maxvalue;
     return (PyObject *)self;
@@ -290,7 +290,6 @@ semlock_check(int kind, int maxvalue)
     return 0;
 }
 
-/* SemLock(kind, value, maxvalue)：自分のページの上の新しいセマフォ。 */
 static PyObject *
 semlock_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
 {
@@ -306,28 +305,27 @@ semlock_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         PyErr_SetString(PyExc_ValueError, "invalid value");
         return NULL;
     }
-    n_shared shared;
-    n_result created = n_shared_create(N_PAGE_BYTES, &shared);
+    n_handle section = 0;
+    n_result created = section_create_memory(n_memory_page_bytes(), &section);
     if (created < 0) {
         return raise_result(created);
     }
-    PyObject *self = semlock_over(type, shared.handle, kind, maxvalue);
+    PyObject *self = semlock_over(type, section, kind, maxvalue);
     if (self == NULL) {
-        n_handle_close((n_handle){shared.handle});
+        n_handle_close(section);
         return NULL;
     }
-    __atomic_store_n(&((SemLockObject *)self)->page->value, (uint32_t)value, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&((SemLockObject *)self)->page->value, (uint64_t)value, __ATOMIC_SEQ_CST);
     return self;
 }
 
-/* _rebuild(handle, kind, maxvalue, name)：起動したプロセスが受け継いだ SemLock。handle は起動の表の中の番号、name は
-   None。 */
 static PyObject *
 semlock_rebuild(PyObject *cls, PyObject *args)
 {
-    int handle, kind, maxvalue;
+    long long handle_val;
+    int kind, maxvalue;
     PyObject *name;
-    if (!PyArg_ParseTuple(args, "iiiO:_rebuild", &handle, &kind, &maxvalue, &name)) {
+    if (!PyArg_ParseTuple(args, "LiiO:_rebuild", &handle_val, &kind, &maxvalue, &name)) {
         return NULL;
     }
     if (name != Py_None) {
@@ -337,7 +335,7 @@ semlock_rebuild(PyObject *cls, PyObject *args)
     if (semlock_check(kind, maxvalue) < 0) {
         return NULL;
     }
-    return semlock_over((PyTypeObject *)cls, handle, kind, maxvalue);
+    return semlock_over((PyTypeObject *)cls, (n_handle)handle_val, kind, maxvalue);
 }
 
 static void
@@ -347,10 +345,10 @@ semlock_dealloc(PyObject *op)
     PyTypeObject *tp = Py_TYPE(self);
     PyObject_GC_UnTrack(self);
     if (self->page != NULL) {
-        n_memory_release((size_t)self->page, N_PAGE_BYTES);
+        n_memory_release(0, self->page, self->page_bytes);
     }
-    if (self->handle >= 0) {
-        n_handle_close((n_handle){self->handle});
+    if (self->handle > 0) {
+        n_handle_close(self->handle);
     }
     tp->tp_free(self);
     Py_DECREF(tp);
@@ -366,7 +364,7 @@ semlock_traverse(PyObject *op, visitproc visit, void *arg)
 static PyObject *
 semlock_handle(PyObject *op, void *Py_UNUSED(closure))
 {
-    return PyLong_FromLong(((SemLockObject *)op)->handle);
+    return PyLong_FromLongLong(((SemLockObject *)op)->handle);
 }
 
 static PyObject *
@@ -400,7 +398,7 @@ static PyMemberDef semlock_members[] = {
 };
 
 static PyGetSetDef semlock_getset[] = {
-    {"handle", semlock_handle, NULL, "the handle of the semaphore's shared page", NULL},
+    {"handle", semlock_handle, NULL, "the handle of the semaphore's shared section", NULL},
     {"name", semlock_name, NULL, "None: a semaphore on Nocturne has no name", NULL},
     {NULL}
 };
@@ -427,54 +425,53 @@ static PyType_Spec semlock_spec = {
 
 typedef struct {
     PyObject_HEAD
-    int32_t handle;
+    n_handle handle;
     void *mapping;
-    Py_ssize_t size;                  /* buffer が見せるバイト */
-    size_t mapped;                    /* 頁の倍数の大きさ */
+    Py_ssize_t size;
+    size_t mapped;
 } SharedObject;
 
-/* Shared(size, handle=-1)：size バイトの共有のページ。新しく作るか、（handle）起動したプロセスが受け継いだもので、
-   そのハンドルはこれが持つ。 */
 static PyObject *
 shared_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
 {
     static char *keywords[] = {"size", "handle", NULL};
     Py_ssize_t size;
-    int handle = -1;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "n|i:Shared", keywords, &size, &handle)) {
+    long long handle_val = -1;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "n|L:Shared", keywords, &size, &handle_val)) {
         return NULL;
     }
     if (size <= 0) {
         PyErr_SetString(PyExc_ValueError, "size must be positive");
         return NULL;
     }
-    size_t mapped = ((size_t)size + N_PAGE_BYTES - 1) & ~(size_t)(N_PAGE_BYTES - 1);
-    bool created = handle < 0;
+    uint64_t page_bytes = n_memory_page_bytes();
+    size_t mapped = ((size_t)size + page_bytes - 1) & ~(size_t)(page_bytes - 1);
+    n_handle handle = handle_val > 0 ? (n_handle)handle_val : 0;
+    bool created = handle <= 0;
     if (created) {
-        n_shared shared;
-        n_result r = n_shared_create(mapped, &shared);
+        n_result r = section_create_memory(mapped, &handle);
         if (r < 0) {
             return raise_result(r);
         }
-        handle = shared.handle;
     }
-    n_result mapping = n_shared_map((n_shared){handle}, mapped, N_MEMORY_ACCESS_READ_WRITE);
-    if (mapping < 0) {
+    void *mapping = NULL;
+    n_result r = n_section_map(handle, 0, 0, mapped, N_MEMORY_READ | N_MEMORY_WRITE, &mapping);
+    if (r < 0) {
         if (created) {
-            n_handle_close((n_handle){handle});
+            n_handle_close(handle);
         }
-        return raise_result(mapping);
+        return raise_result(r);
     }
     SharedObject *self = (SharedObject *)type->tp_alloc(type, 0);
     if (self == NULL) {
-        n_memory_release((size_t)mapping, mapped);
+        n_memory_release(0, mapping, mapped);
         if (created) {
-            n_handle_close((n_handle){handle});
+            n_handle_close(handle);
         }
         return NULL;
     }
     self->handle = handle;
-    self->mapping = (void *)(size_t)mapping;
+    self->mapping = mapping;
     self->size = size;
     self->mapped = mapped;
     return (PyObject *)self;
@@ -487,10 +484,10 @@ shared_dealloc(PyObject *op)
     PyTypeObject *tp = Py_TYPE(self);
     PyObject_GC_UnTrack(self);
     if (self->mapping != NULL) {
-        n_memory_release((size_t)self->mapping, self->mapped);
+        n_memory_release(0, self->mapping, self->mapped);
     }
-    if (self->handle >= 0) {
-        n_handle_close((n_handle){self->handle});
+    if (self->handle > 0) {
+        n_handle_close(self->handle);
     }
     tp->tp_free(self);
     Py_DECREF(tp);
@@ -503,7 +500,6 @@ shared_traverse(PyObject *op, visitproc visit, void *arg)
     return 0;
 }
 
-/* memoryview はオブジェクトを持つので、それがある間ページはマップされたまま。 */
 static int
 shared_getbuffer(PyObject *op, Py_buffer *view, int flags)
 {
@@ -514,7 +510,7 @@ shared_getbuffer(PyObject *op, Py_buffer *view, int flags)
 static PyObject *
 shared_handle(PyObject *op, void *Py_UNUSED(closure))
 {
-    return PyLong_FromLong(((SharedObject *)op)->handle);
+    return PyLong_FromLongLong(((SharedObject *)op)->handle);
 }
 
 static PyObject *
@@ -524,7 +520,7 @@ shared_size(PyObject *op, void *Py_UNUSED(closure))
 }
 
 static PyGetSetDef shared_getset[] = {
-    {"handle", shared_handle, NULL, "the handle of the shared object", NULL},
+    {"handle", shared_handle, NULL, "the handle of the shared section", NULL},
     {"size", shared_size, NULL, "the bytes the buffer shows", NULL},
     {NULL}
 };
@@ -546,33 +542,32 @@ static PyType_Spec shared_spec = {
     .slots = shared_slots,
 };
 
-/* ---- チャネル ---- */
+/* ---- チャンネル ---- */
 
-/* channel_pair()：新しいチャネルの両端。 */
 static PyObject *
 mp_channel_pair(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
-    n_channel one, other;
-    n_result r = n_channel_pair(&other, &one);
+    n_handle one = 0, other = 0;
+    n_result r = n_channel_create(_Py_nocturne_job(), &other, &one);
     if (r < 0) {
         return raise_result(r);
     }
-    return Py_BuildValue("(ii)", one.handle, other.handle);
+    return Py_BuildValue("(LL)", (long long)one, (long long)other);
 }
 
-/* channel_send(handle, data, handles=())：handles の一つごとに空のメッセージを送ってから、data を一つのメッセージで
-   送る。handles はここで開いたまま。受け手が取っていない 1 MiB を持つ間、送りは待つ（§4）。 */
 static PyObject *
 mp_channel_send(PyObject *module, PyObject *args)
 {
-    int channel;
+    long long ch_val;
     Py_buffer data;
     PyObject *handles = NULL;
-    if (!PyArg_ParseTuple(args, "iy*|O:channel_send", &channel, &data, &handles)) {
+    if (!PyArg_ParseTuple(args, "Ly*|O:channel_send", &ch_val, &data, &handles)) {
         return NULL;
     }
+    n_handle channel = (n_handle)ch_val;
     PyObject *fast = NULL;
     Py_ssize_t count = 0;
+    n_handle *attached = NULL;
     if (handles != NULL) {
         fast = PySequence_Fast(handles, "handles must be a sequence");
         if (fast == NULL) {
@@ -580,42 +575,74 @@ mp_channel_send(PyObject *module, PyObject *args)
             return NULL;
         }
         count = PySequence_Fast_GET_SIZE(fast);
-    }
-    n_result r = 0;
-    for (Py_ssize_t i = 0; r >= 0 && i < count; i++) {
-        int carried = PyLong_AsInt(PySequence_Fast_GET_ITEM(fast, i));
-        if (carried == -1 && PyErr_Occurred()) {
-            goto fail;
+        if (count > 0) {
+            attached = PyMem_RawMalloc((size_t)count * sizeof *attached);
+            if (attached == NULL) {
+                Py_DECREF(fast);
+                PyBuffer_Release(&data);
+                return PyErr_NoMemory();
+            }
+            for (Py_ssize_t i = 0; i < count; i++) {
+                long long h = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(fast, i));
+                if (h == -1 && PyErr_Occurred()) {
+                    PyMem_RawFree(attached);
+                    Py_DECREF(fast);
+                    PyBuffer_Release(&data);
+                    return NULL;
+                }
+                attached[i] = (n_handle)h;
+            }
         }
-        Py_BEGIN_ALLOW_THREADS
-        r = n_channel_send((n_channel){channel}, NULL, 0, (n_handle){carried});
-        Py_END_ALLOW_THREADS
     }
-    if (r >= 0) {
-        Py_BEGIN_ALLOW_THREADS
-        r = n_channel_send((n_channel){channel}, data.buf, (size_t)data.len, (n_handle){-1});
-        Py_END_ALLOW_THREADS
+    struct n_frame_build b;
+    uint64_t aligned = ((uint64_t)data.len + 7ull) & ~7ull;
+    struct mp_msg_payload *p = n_frame_build_begin(&b, sizeof *p, aligned);
+    if (p == NULL) {
+        PyMem_RawFree(attached);
+        Py_XDECREF(fast);
+        PyBuffer_Release(&data);
+        return PyErr_NoMemory();
     }
+    p->data = n_frame_build_bytes(&b, data.buf, (uint64_t)data.len, (uint64_t)data.len);
+    struct n_frame *frame = NULL;
+    uint64_t frame_bytes = 0;
+    n_result r = n_frame_build_end(&b, _PY_MP_MSG_SCHEMA, attached, (uint64_t)count, &frame, &frame_bytes);
+    PyMem_RawFree(attached);
     Py_XDECREF(fast);
     PyBuffer_Release(&data);
     if (r < 0) {
         return raise_result(r);
     }
+    for (;;) {
+        Py_BEGIN_ALLOW_THREADS
+        r = n_channel_send(channel, frame, frame_bytes);
+        Py_END_ALLOW_THREADS
+        if (r != -N_ERR_NO_MEMORY) {
+            break;
+        }
+        int woke;
+        Py_BEGIN_ALLOW_THREADS
+        woke = _PyOS_NocturneWait(channel, N_CHANNEL_SENDABLE | N_EVENT_CLOSED, NULL, 0, N_CLOCK_NEVER);
+        Py_END_ALLOW_THREADS
+        if (woke < 0 && PyErr_CheckSignals() < 0) {
+            n_free(frame);
+            return NULL;
+        }
+    }
+    n_free(frame);
+    if (r < 0) {
+        return raise_result(r);
+    }
     Py_RETURN_NONE;
-fail:
-    Py_XDECREF(fast);
-    PyBuffer_Release(&data);
-    return NULL;
 }
 
-/* チャネルにメッセージが来るか、相手の端が無くなるまで待つ：0 か、例外つきの -1。 */
 static int
-channel_wait(int32_t channel)
+channel_wait(n_handle channel)
 {
     for (;;) {
         int woke;
         Py_BEGIN_ALLOW_THREADS
-        woke = _PyOS_NocturneWait(channel, N_EVENT_RECEIVABLE | N_EVENT_CLOSED, NULL, 0, N_CLOCK_NEVER);
+        woke = _PyOS_NocturneWait(channel, N_CHANNEL_RECEIVABLE | N_EVENT_CLOSED, NULL, 0, N_CLOCK_NEVER);
         Py_END_ALLOW_THREADS
         if (woke >= 0) {
             return 0;
@@ -626,17 +653,15 @@ channel_wait(int32_t channel)
     }
 }
 
-/* channel_receive(handle, maxsize=None)：(data, handles)。次のメッセージと、その前に添えて渡ったハンドルで、来るまで
-   待つ。メッセージが maxsize より長ければ data は None で、メッセージは捨てる。相手の端が無くなり、何も残っていなければ
-   EOFError。 */
 static PyObject *
 mp_channel_receive(PyObject *module, PyObject *args)
 {
-    int channel;
+    long long ch_val;
     PyObject *maxsize_object = Py_None;
-    if (!PyArg_ParseTuple(args, "i|O:channel_receive", &channel, &maxsize_object)) {
+    if (!PyArg_ParseTuple(args, "L|O:channel_receive", &ch_val, &maxsize_object)) {
         return NULL;
     }
+    n_handle channel = (n_handle)ch_val;
     Py_ssize_t maxsize = PY_SSIZE_T_MAX;
     if (maxsize_object != Py_None) {
         maxsize = PyLong_AsSsize_t(maxsize_object);
@@ -644,122 +669,144 @@ mp_channel_receive(PyObject *module, PyObject *args)
             return NULL;
         }
     }
-    PyObject *carried = PyList_New(0);
-    if (carried == NULL) {
-        return NULL;
-    }
+    struct n_frame *frame = NULL;
+    uint64_t cap = 0;
     for (;;) {
-        n_result size;
+        n_result r;
         Py_BEGIN_ALLOW_THREADS
-        size = n_channel_receive((n_channel){channel}, NULL, 0, NULL, N_CHANNEL_RECEIVE_OPTIONS_PEEK);
+        r = n_channel_take(channel, false, NULL, &frame, &cap);
         Py_END_ALLOW_THREADS
-        if (size == -N_ERR_NOT_READY) {
+        if (r == -N_ERR_NOT_READY) {
             if (channel_wait(channel) < 0) {
-                goto fail;
+                n_free(frame);
+                return NULL;
             }
             continue;
         }
-        if (size == -N_ERR_CLOSED) {
+        if (r == -N_ERR_CLOSED) {
+            n_free(frame);
             PyErr_SetNone(PyExc_EOFError);
-            goto fail;
+            return NULL;
         }
-        if (size < 0) {
-            raise_result(size);
-            goto fail;
+        if (r < 0) {
+            n_free(frame);
+            return raise_result(r);
         }
-        if (size > maxsize) {
-            n_result dropped;
-            Py_BEGIN_ALLOW_THREADS
-            dropped = n_channel_receive((n_channel){channel}, NULL, 0, NULL, N_CHANNEL_RECEIVE_OPTIONS_DISCARD);
-            Py_END_ALLOW_THREADS
-            if (dropped < 0) {
-                raise_result(dropped);
-                goto fail;
+        if (!n_frame_fits(frame, (uint64_t)r)) {
+            n_free(frame);
+            return raise_result(-N_ERR_CORRUPT);
+        }
+        PyObject *carried = PyList_New(0);
+        if (carried == NULL) {
+            n_frame_close(frame, (uint64_t)r);
+            n_free(frame);
+            return NULL;
+        }
+        const n_handle *hs = n_frame_handles(frame);
+        for (uint64_t i = 0; i < frame->handle_count; i++) {
+            PyObject *hobj = PyLong_FromLongLong(hs[i]);
+            if (hobj == NULL || PyList_Append(carried, hobj) < 0) {
+                Py_XDECREF(hobj);
+                for (uint64_t k = i; k < frame->handle_count; k++) {
+                    if (hs[k] > 0) n_handle_close(hs[k]);
+                }
+                for (Py_ssize_t j = 0; j < PyList_GET_SIZE(carried); j++) {
+                    n_handle ch = (n_handle)PyLong_AsLongLong(PyList_GET_ITEM(carried, j));
+                    if (ch > 0) n_handle_close(ch);
+                }
+                Py_DECREF(carried);
+                n_free(frame);
+                return NULL;
             }
+            Py_DECREF(hobj);
+        }
+
+        const void *bytes_ptr = NULL;
+        uint64_t bytes_len = 0;
+        if (n_frame_is(frame, _PY_MP_MSG_SCHEMA) && frame->payload_bytes >= sizeof(struct mp_msg_payload)) {
+            const struct mp_msg_payload *p = n_frame_payload(frame);
+            if (n_frame_slice_fits(frame, p->data, 1)) {
+                n_text t = n_frame_text(frame, p->data);
+                bytes_ptr = t.utf8_ptr;
+                bytes_len = t.byte_len;
+            }
+        }
+        else if (n_frame_is(frame, N_COMMAND_TEXT_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_text)) {
+            const struct n_command_text *t = n_frame_payload(frame);
+            if (n_frame_slice_fits(frame, t->text, 1)) {
+                n_text s = n_frame_text(frame, t->text);
+                bytes_ptr = s.utf8_ptr;
+                bytes_len = s.byte_len;
+            }
+        }
+        if ((Py_ssize_t)bytes_len > maxsize) {
+            n_free(frame);
             return Py_BuildValue("(ON)", Py_None, carried);
         }
-        PyObject *data = PyBytes_FromStringAndSize(NULL, size);
+        PyObject *data = PyBytes_FromStringAndSize((const char *)bytes_ptr, (Py_ssize_t)bytes_len);
+        n_free(frame);
         if (data == NULL) {
-            goto fail;
-        }
-        n_handle attached = {-1};
-        n_result got;
-        Py_BEGIN_ALLOW_THREADS
-        got = n_channel_receive((n_channel){channel}, (uint8_t *)PyBytes_AS_STRING(data), (size_t)size, &attached, 0);
-        Py_END_ALLOW_THREADS
-        if (got == -N_ERR_NOT_READY || got > size) {
-            /* 測ったメッセージはほかのスレッドが取った（大きいメッセージは受けずに大きさが返る） */
-            Py_DECREF(data);
-            continue;
-        }
-        if (got < 0) {
-            Py_DECREF(data);
-            if (got == -N_ERR_CLOSED) {
-                PyErr_SetNone(PyExc_EOFError);
+            for (Py_ssize_t j = 0; j < PyList_GET_SIZE(carried); j++) {
+                n_handle ch = (n_handle)PyLong_AsLongLong(PyList_GET_ITEM(carried, j));
+                if (ch > 0) n_handle_close(ch);
             }
-            else {
-                raise_result(got);
-            }
-            goto fail;
-        }
-        if (attached.handle >= 0) {
-            Py_DECREF(data);
-            PyObject *h = PyLong_FromLong(attached.handle);
-            if (h == NULL || PyList_Append(carried, h) < 0) {
-                Py_XDECREF(h);
-                n_handle_close(attached);
-                goto fail;
-            }
-            Py_DECREF(h);
-            continue;
+            Py_DECREF(carried);
+            return NULL;
         }
         return Py_BuildValue("(NN)", data, carried);
     }
-fail:
-    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(carried); i++) {
-        n_handle_close((n_handle){(int32_t)PyLong_AsLong(PyList_GET_ITEM(carried, i))});
-    }
-    Py_DECREF(carried);
-    return NULL;
 }
 
 /* ---- wait ---- */
 
 struct waited {
-    PyObject *object;                 /* 呼び手の並びから借りる */
-    int32_t handle;                   /* -1 は待つものが無い */
-    uint32_t interest;
-    uint32_t ready;                   /* N_EVENT_* */
+    PyObject *object;
+    n_handle handle;
+    int kind;                         /* _PY_FD_* または 0（汎用ハンドル） */
+    uint64_t interest;
+    bool ready;
 };
 
-/* 呼び手の並びのハンドル：0 か、例外つきの -1。ハンドルはそのまま。記述子（Nocturne/descriptors.h）は持つバイトに
-   すぐ答え、残りをそのハンドルで待つ。 */
 static int
 read_waited(bool descriptors, struct waited *out, Py_ssize_t n, PyObject *fast)
 {
     for (Py_ssize_t i = 0; i < n; i++) {
         PyObject *object = PySequence_Fast_GET_ITEM(fast, i);
-        int value = PyLong_AsInt(object);
+        long long value = PyLong_AsLongLong(object);
         if (value == -1 && PyErr_Occurred()) {
             return -1;
         }
-        struct waited w = {.object = object, .handle = value, .interest = N_EVENT_RECEIVABLE | N_EVENT_CLOSED};
+        struct waited w = {.object = object, .handle = (n_handle)value, .kind = 0,
+                           .interest = N_CHANNEL_RECEIVABLE | N_EVENT_CLOSED, .ready = false};
         if (descriptors) {
-            int ready = _Py_fd_poll(value, &w.handle);
+            n_handle h = 0;
+            int kind = 0;
+            int ready = _Py_fd_poll((int)value, &h, &kind);
             if (ready < 0) {
                 PyErr_SetFromErrno(PyExc_OSError);
                 return -1;
             }
-            w.ready = (uint32_t)ready & (N_EVENT_RECEIVABLE | N_EVENT_CLOSED);
+            w.handle = h;
+            w.kind = kind;
+            w.ready = (ready & (_PY_POLL_READ | _PY_POLL_CLOSED)) != 0;
+            w.interest = (kind == _PY_FD_TCP || kind == _PY_FD_UDP)
+                         ? (N_SOCKET_RECEIVABLE | N_EVENT_CLOSED)
+                         : (N_CHANNEL_RECEIVABLE | N_EVENT_CLOSED);
         }
         else {
-            n_result kind = n_handle_kind((n_handle){value});
-            if (kind < 0) {
-                raise_result(kind);
-                return -1;
+            if (_Py_nocturne_handle_type_is(w.handle, N_TYPE_PROCESS)) {
+                w.interest = N_PROCESS_ENDED;
             }
-            if (kind == N_KIND_APP) {
-                w.interest = N_EVENT_APP_ENDED;
+            else if (_Py_nocturne_handle_type_is(w.handle, N_TYPE_TCP) ||
+                     _Py_nocturne_handle_type_is(w.handle, N_TYPE_UDP)) {
+                w.interest = N_SOCKET_RECEIVABLE | N_EVENT_CLOSED;
+            }
+            else if (_Py_nocturne_handle_type_is(w.handle, N_TYPE_CHANNEL)) {
+                w.interest = N_CHANNEL_RECEIVABLE | N_EVENT_CLOSED;
+            }
+            else {
+                raise_result(-N_ERR_NO_HANDLE);
+                return -1;
             }
         }
         out[i] = w;
@@ -779,8 +826,6 @@ ready_objects(const struct waited *list, Py_ssize_t from, Py_ssize_t to)
     return result;
 }
 
-/* wait(handles, descriptors, timeout=None)：(用意のできたハンドル, 用意のできた記述子)。どれかの用意ができるか、
-   timeout 秒が過ぎるまで待つ。 */
 static PyObject *
 mp_wait(PyObject *module, PyObject *args)
 {
@@ -796,15 +841,15 @@ mp_wait(PyObject *module, PyObject *args)
     PyObject *hfast = PySequence_Fast(handles_object, "handles must be a sequence");
     PyObject *dfast = hfast == NULL ? NULL : PySequence_Fast(descriptors_object, "descriptors must be a sequence");
     struct waited *list = NULL;
-    struct n_notification *events = NULL;
-    n_events queue = {-1};
+    struct n_completion *events = NULL;
+    n_handle cq = 0;
     if (dfast == NULL) {
         goto done;
     }
     Py_ssize_t nh = PySequence_Fast_GET_SIZE(hfast), nd = PySequence_Fast_GET_SIZE(dfast);
     Py_ssize_t n = nh + nd;
     list = PyMem_New(struct waited, n > 0 ? n : 1);
-    events = PyMem_New(struct n_notification, n + 1);
+    events = PyMem_New(struct n_completion, n + 2);
     if (list == NULL || events == NULL) {
         PyErr_NoMemory();
         goto done;
@@ -812,47 +857,53 @@ mp_wait(PyObject *module, PyObject *args)
     if (read_waited(false, list, nh, hfast) < 0 || read_waited(true, list + nh, nd, dfast) < 0) {
         goto done;
     }
-    n_result created = n_events_create(&queue);
+    n_result created = _Py_nocturne_cq_create((uint64_t)(n + 4), &cq);
     if (created < 0) {
-        queue.handle = -1;
+        cq = 0;
         raise_result(created);
         goto done;
     }
     bool ready_now = false;
     for (Py_ssize_t i = 0; i < n; i++) {
-        ready_now |= list[i].ready != 0;
-        if (list[i].handle < 0) {
+        if (list[i].ready) {
+            ready_now = true;
+        }
+        if (list[i].handle <= 0) {
             continue;
         }
-        n_result watched = n_events_watch(queue, (n_handle){list[i].handle}, list[i].interest, (uint64_t)i);
+        n_result watched = n_handle_watch(list[i].handle, list[i].interest, cq, (uint64_t)i);
         if (watched < 0) {
             raise_result(watched);
             goto done;
         }
+        if (_Py_nocturne_handle_ready_now(list[i].handle, list[i].kind, list[i].interest) != 0) {
+            list[i].ready = true;
+            ready_now = true;
+        }
     }
-    /* 今用意のできたものがあれば、残りを待たない */
-    uint64_t until = ready_now ? 0 : deadline;
-    for (;;) {
-        n_result got;
-        Py_BEGIN_ALLOW_THREADS
-        got = _PyOS_NocturneWaitEvents(queue, events, (size_t)(n + 1), until);
-        Py_END_ALLOW_THREADS
-        if (got == -N_ERR_CANCELLED) {
-            if (PyErr_CheckSignals() < 0) {
+    if (!ready_now) {
+        for (;;) {
+            n_result got;
+            Py_BEGIN_ALLOW_THREADS
+            got = _PyOS_NocturneWaitEvents(cq, events, (uint64_t)(n + 2), deadline);
+            Py_END_ALLOW_THREADS
+            if (got == -N_ERR_CANCELLED) {
+                if (PyErr_CheckSignals() < 0) {
+                    goto done;
+                }
+                continue;
+            }
+            if (got < 0) {
+                raise_result(got);
                 goto done;
             }
-            continue;
-        }
-        if (got < 0) {
-            raise_result(got);
-            goto done;
-        }
-        for (n_result i = 0; i < got; i++) {
-            if (events[i].token < (uint64_t)n) {
-                list[events[i].token].ready |= events[i].events & list[events[i].token].interest;
+            for (n_result i = 0; i < got; i++) {
+                if (events[i].key < (uint64_t)n && (events[i].info & list[events[i].key].interest)) {
+                    list[events[i].key].ready = true;
+                }
             }
+            break;
         }
-        break;
     }
     PyObject *ready_handles = ready_objects(list, 0, nh);
     PyObject *ready_descriptors = ready_handles == NULL ? NULL : ready_objects(list, nh, n);
@@ -863,8 +914,8 @@ mp_wait(PyObject *module, PyObject *args)
         Py_XDECREF(ready_handles);
     }
 done:
-    if (queue.handle >= 0) {
-        n_handle_close((n_handle){queue.handle});
+    if (cq > 0) {
+        n_handle_close(cq);
     }
     PyMem_Free(list);
     PyMem_Free(events);
@@ -877,10 +928,10 @@ static PyMethodDef mp_functions[] = {
     {"channel_pair", mp_channel_pair, METH_NOARGS, "channel_pair()\n--\n\nA new channel's two ends."},
     {"channel_send", mp_channel_send, METH_VARARGS,
      "channel_send(handle, data, handles=(), /)\n--\n\n"
-     "Send data as one message, carrying the handles before it."},
+     "Send data as one NFrame message with attached handles."},
     {"channel_receive", mp_channel_receive, METH_VARARGS,
      "channel_receive(handle, maxsize=None, /)\n--\n\n"
-     "The next message and the handles carried before it: (data, handles).\n"
+     "The next message and its attached handles: (data, handles).\n"
      "data is None for a message longer than maxsize, which is dropped."},
     {"wait", mp_wait, METH_VARARGS,
      "wait(handles, descriptors, timeout=None, /)\n--\n\n"
@@ -913,8 +964,7 @@ mp_exec(PyObject *module)
     if (flags == NULL || PyModule_Add(module, "flags", flags) < 0) {
         return -1;
     }
-    /* 共有の記憶とそのマップの単位（multiprocessing.heap） */
-    return PyModule_AddIntConstant(module, "PAGESIZE", (long)N_PAGE_BYTES);
+    return PyModule_AddIntConstant(module, "PAGESIZE", (long)n_memory_page_bytes());
 }
 
 static int

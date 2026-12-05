@@ -1,16 +1,5 @@
-/* _nocturne: the os module's own module on Nocturne, as nt is on Windows and
-   posix elsewhere (ports/cpython/README.md). 名前 nocturne は Nocturne の契約の
-   バインディングのパッケージ（Lib\nocturne）。
-
-   Lib/os.py takes its functions from here, Lib/nocturnepath.py is os.path and
-   Lib/subprocess.py launches apps with _launch. The functions speak of
-   Python's descriptors (Nocturne/descriptors.c) and of the paths of C:
-   (docs/nocturne-native-abi.md §3). A failure is an OSError whose errno is the
-   N_ERR_* code, which libc's errno.h names.
-
-   Nocturne has no modes, links, fork or exec, so what Python's os has for them
-   is not here. A name never has a link to follow, so follow_symlinks changes
-   nothing, and dir_fd is not supported (os.supports_dir_fd is empty). */
+/* _nocturne: Nocturne の os モジュールネイティブ層（64 bit ABI）。
+   Lib/os.py、Lib/nocturnepath.py、Lib/subprocess.py、Lib/multiprocessing/* が利用する。 */
 #include "Python.h"
 #include "pycore_call.h"          // _PyObject_CallNoArgs()
 #include "pycore_fileutils.h"     // _Py_read(), _Py_write(), _Py_fstat_noraise()
@@ -20,21 +9,31 @@
 #include "pycore_signal.h"        // _PyOS_NocturneWait()
 #include "pycore_time.h"          // _PyTime_ObjectToTimespec()
 #include "descriptors.h"
+#include "cmd_io.h"
 
 #include <errno.h>
+#include <nocturne/core/job.h>
+#include <nocturne/core/session.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* os.access's modes. Nocturne decides who may read or write a document when
-   it is opened, so access says whether the entry is there. */
 #define F_OK 0
 #define X_OK 1
 #define W_OK 2
 #define R_OK 4
 
-/* How many entries a scandir iterator asks the system for at a time. */
-#define SCANDIR_BATCH 64
+static uint64_t
+align8(uint64_t n)
+{
+    return (n + 7ull) & ~7ull;
+}
+
+static n_text
+ntext_cstr(const char *s)
+{
+    return (n_text){(const uint8_t *)s, s ? strlen(s) : 0};
+}
 
 typedef struct {
     PyTypeObject *StatResultType;
@@ -54,7 +53,6 @@ get_state(PyObject *module)
     return (nocturne_state *)state;
 }
 
-/* The state of the module whose type made op. */
 static nocturne_state *
 type_state(PyObject *op)
 {
@@ -62,19 +60,19 @@ type_state(PyObject *op)
     return module == NULL ? NULL : get_state(module);
 }
 
-/* ---- failures ---- */
+/* ---- 失敗 ---- */
 
 static PyObject *
 raise_result(n_result r, PyObject *filename)
 {
-    errno = (int)-r;
+    errno = (int)(r < 0 ? -r : r);
     return PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, filename);
 }
 
 static PyObject *
 raise_result2(n_result r, PyObject *filename, PyObject *filename2)
 {
-    errno = (int)-r;
+    errno = (int)(r < 0 ? -r : r);
     return PyErr_SetFromErrnoWithFilenameObjects(PyExc_OSError, filename, filename2);
 }
 
@@ -88,18 +86,16 @@ dir_fd_unavailable(PyObject *dir_fd)
     return 0;
 }
 
-/* ---- path arguments ---- */
+/* ---- パス引数 ---- */
 
-/* An argument that names an entry of C: (str, bytes or os.PathLike), or a
-   descriptor where the function takes one. */
 typedef struct {
-    bool nullable;                /* None is the current folder */
+    bool nullable;
     bool allow_fd;
-    PyObject *object;             /* what was passed */
-    PyObject *bytes;              /* its UTF-8 bytes (surrogateescape) */
-    const char *narrow;           /* what the system is given */
-    int fd;                       /* -1 unless a descriptor was passed */
-    bool is_bytes;                /* names come back as bytes */
+    PyObject *object;
+    PyObject *bytes;
+    const char *narrow;
+    int fd;
+    bool is_bytes;
 } path_arg;
 
 #define PATH_ARG(nullable_, allow_fd_) \
@@ -112,7 +108,6 @@ path_clear(path_arg *path)
     Py_CLEAR(path->bytes);
 }
 
-/* PEP 519: the str or bytes a path-like object stands for (Include/osmodule.h). */
 PyObject *
 PyOS_FSPath(PyObject *path)
 {
@@ -148,7 +143,6 @@ nocturne_fspath(PyObject *module, PyObject *path)
     return PyOS_FSPath(path);
 }
 
-/* A PyArg converter ("O&") for path_arg. The caller clears it. */
 static int
 path_converter(PyObject *o, void *p)
 {
@@ -191,7 +185,6 @@ path_converter(PyObject *o, void *p)
     return Py_CLEANUP_SUPPORTED;
 }
 
-/* The complete path the argument names inside the current folder. */
 static int
 path_complete(const path_arg *path, char out[_PY_PATH_MAX])
 {
@@ -202,7 +195,6 @@ path_complete(const path_arg *path, char out[_PY_PATH_MAX])
     return 0;
 }
 
-/* A name of C: in the argument's type: bytes for bytes, str otherwise. */
 static PyObject *
 path_name(const path_arg *path, const char *name, size_t length)
 {
@@ -212,23 +204,22 @@ path_name(const path_arg *path, const char *name, size_t length)
     return PyUnicode_DecodeFSDefaultAndSize(name, (Py_ssize_t)length);
 }
 
-/* ---- stat_result and terminal_size ---- */
+/* ---- stat_result / terminal_size ---- */
 
 static PyStructSequence_Field stat_result_fields[] = {
-    {"st_mode", "S_IFDIR for a folder, S_IFREG for a document, readable and writable"},
-    {"st_ino", "the entry's identifier on C:, which stays with it when it moves"},
-    {"st_dev", "0: C: is the one drive"},
-    {"st_nlink", "1: an entry has one name"},
-    {"st_uid", "the user the entry belongs to (0: the system)"},
-    {"st_gid", "0: Nocturne has no groups"},
+    {"st_mode", "S_IFDIR for a node, S_IFREG for a file"},
+    {"st_ino", "the entry's node_id on the volume"},
+    {"st_dev", "0"},
+    {"st_nlink", "1"},
+    {"st_uid", "0"},
+    {"st_gid", "0"},
     {"st_size", "total size, in bytes"},
-    /* The NULLs are PyStructSequence_UnnamedField (nocturne_exec). */
     {NULL, "integer time of last modification"},
     {NULL, "integer time of last modification"},
     {NULL, "integer time of last modification"},
-    {"st_atime", "time of last modification: C: keeps no time of access"},
+    {"st_atime", "time of last modification"},
     {"st_mtime", "time of last modification"},
-    {"st_ctime", "time of last modification: C: keeps no time of change"},
+    {"st_ctime", "time of last modification"},
     {"st_atime_ns", "time of last modification in nanoseconds"},
     {"st_mtime_ns", "time of last modification in nanoseconds"},
     {"st_ctime_ns", "time of last modification in nanoseconds"},
@@ -237,9 +228,7 @@ static PyStructSequence_Field stat_result_fields[] = {
 
 static PyStructSequence_Desc stat_result_desc = {
     "os.stat_result",
-    "stat_result: Result from stat, fstat, or lstat.\n\n"
-    "As a tuple: (mode, ino, dev, nlink, uid, gid, size, atime, mtime, ctime);\n"
-    "the attributes also give the times as floats and in nanoseconds.",
+    "stat_result: Result from stat, fstat, or lstat.",
     stat_result_fields,
     10
 };
@@ -257,7 +246,6 @@ static PyStructSequence_Desc terminal_size_desc = {
     2
 };
 
-/* Sets the integer, float and nanosecond fields of one time. */
 static int
 stat_set_time(PyObject *v, int index, int64_t seconds, int nanoseconds)
 {
@@ -303,76 +291,49 @@ stat_result_make(nocturne_state *state, const struct _Py_stat_struct *st)
 }
 
 static PyObject *
-stat_result_of_entry(nocturne_state *state, const struct n_entry *entry)
+stat_result_of_entry(nocturne_state *state, const struct _Py_nocturne_entry *entry)
 {
     struct _Py_stat_struct st;
     _Py_entry_stat(entry, &st);
     return stat_result_make(state, &st);
 }
 
-/* ---- the environment ---- */
+/* ---- 環境（プロセス内の os.environ と Python 親子間の引き継ぎ） ---- */
 
-/* このアプリの Python の環境：os.environ の元と、起動するアプリが受ける環境。初めは起動の環境（中核のライブラリーの
-   n_environment。変わらない）で、putenv と unsetenv が変えると、それからは配列と文字列がこのモジュールのもの
-   になる。起動の環境は変わらないので、C の getenv は起動の環境を読み続ける。 */
 static struct {
     PyMutex lock;
-    char **strings;               /* "NAME=value", ended by NULL */
+    char **strings;
     size_t count;
 } environment;
 
-/* 起動の時の環境の index 番目の "名前=値" を、NUL で終えた PyMem_RawMalloc の領域で返す。NULL は記憶が足りない。 */
-static char *
-environment_launched(size_t index)
-{
-    size_t capacity = 256;
-    for (;;) {
-        char *text = PyMem_RawMalloc(capacity + 1);
-        if (text == NULL) {
-            return NULL;
-        }
-        n_result length = n_environment(index, text, capacity);
-        if (length < 0) {
-            text[0] = '\0';
-            return text;
-        }
-        if ((size_t)length <= capacity) {
-            text[length] = '\0';
-            return text;
-        }
-        PyMem_RawFree(text);
-        capacity = (size_t)length;
-    }
-}
-
-/* モジュール自身の環境のコピー。錠を持って呼ぶ。 */
 static int
 environment_own(void)
 {
     if (environment.strings != NULL) {
         return 0;
     }
-    size_t count = n_environment_count();
+    size_t count = _Py_nocturne_initial_env_count();
     char **strings = PyMem_RawCalloc(count + 1, sizeof *strings);
     if (strings == NULL) {
         return -1;
     }
     for (size_t i = 0; i < count; i++) {
-        strings[i] = environment_launched(i);
+        const char *kv = _Py_nocturne_initial_env_at(i);
+        size_t len = kv ? strlen(kv) : 0;
+        strings[i] = PyMem_RawMalloc(len + 1);
         if (strings[i] == NULL) {
-            for (size_t k = 0; k < i; k++) {
-                PyMem_RawFree(strings[k]);
-            }
+            for (size_t k = 0; k < i; k++) PyMem_RawFree(strings[k]);
             PyMem_RawFree(strings);
             return -1;
         }
+        if (len > 0) memcpy(strings[i], kv, len);
+        strings[i][len] = '\0';
     }
     environment.strings = strings;
     environment.count = count;
     return 0;
 }
 
-/* The index of name's string, or count. Called with the lock. */
 static size_t
 environment_find(const char *name, size_t length)
 {
@@ -384,7 +345,6 @@ environment_find(const char *name, size_t length)
     return i;
 }
 
-/* A copy of the environment as bytes objects, for a launch. */
 static PyObject *
 environment_snapshot(void)
 {
@@ -512,7 +472,6 @@ nocturne_unsetenv(PyObject *module, PyObject *arg)
     Py_RETURN_NONE;
 }
 
-/* os.environ's data: bytes names to bytes values. */
 static PyObject *
 environ_dict(void)
 {
@@ -544,10 +503,10 @@ environ_dict(void)
     return dict;
 }
 
-/* ---- entries of C: ---- */
+/* ---- ストア項目操作 ---- */
 
 static PyObject *
-nocturne_stat_impl(PyObject *module, path_arg *path, const char *function)
+nocturne_stat_impl(PyObject *module, path_arg *path)
 {
     struct _Py_stat_struct st;
     int r;
@@ -571,7 +530,7 @@ nocturne_stat(PyObject *module, PyObject *args, PyObject *kwargs)
                                      &follow)) {
         return NULL;
     }
-    PyObject *result = dir_fd_unavailable(dir_fd) < 0 ? NULL : nocturne_stat_impl(module, &path, "stat");
+    PyObject *result = dir_fd_unavailable(dir_fd) < 0 ? NULL : nocturne_stat_impl(module, &path);
     path_clear(&path);
     return result;
 }
@@ -585,7 +544,7 @@ nocturne_lstat(PyObject *module, PyObject *args, PyObject *kwargs)
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&|$O:lstat", keywords, path_converter, &path, &dir_fd)) {
         return NULL;
     }
-    PyObject *result = dir_fd_unavailable(dir_fd) < 0 ? NULL : nocturne_stat_impl(module, &path, "lstat");
+    PyObject *result = dir_fd_unavailable(dir_fd) < 0 ? NULL : nocturne_stat_impl(module, &path);
     path_clear(&path);
     return result;
 }
@@ -614,7 +573,7 @@ nocturne_listdir(PyObject *module, PyObject *args, PyObject *kwargs)
     }
     PyObject *result = NULL;
     char folder[_PY_PATH_MAX];
-    struct n_entry *entries = NULL;
+    struct _Py_nocturne_entry *entries = NULL;
     n_result count = 0;
     if (path_complete(&path, folder) < 0) {
         goto done;
@@ -657,7 +616,12 @@ nocturne_mkdir(PyObject *module, PyObject *args, PyObject *kwargs)
     if (dir_fd_unavailable(dir_fd) == 0 && path_complete(&path, full) == 0) {
         n_result r;
         Py_BEGIN_ALLOW_THREADS
-        r = n_folder_create(full, strlen(full));
+        n_handle h = 0;
+        r = _Py_nocturne_store_create(full, N_STORE_ACCESS_READ | N_STORE_ACCESS_WRITE,
+                                      N_STORE_OPEN_CREATE | N_STORE_OPEN_NEW, "node_general", &h);
+        if (r >= 0 && h > 0) {
+            n_handle_close(h);
+        }
         Py_END_ALLOW_THREADS
         result = r < 0 ? raise_result(r, path.object) : Py_NewRef(Py_None);
     }
@@ -665,10 +629,8 @@ nocturne_mkdir(PyObject *module, PyObject *args, PyObject *kwargs)
     return result;
 }
 
-/* Removes the entry path names if it is of kind (N_KIND_FOLDER or
-   N_KIND_DOCUMENT); one of the other kind fails with mismatch. */
 static PyObject *
-remove_entry(PyObject *args, PyObject *kwargs, const char *format, uint32_t kind, int mismatch)
+remove_entry(PyObject *args, PyObject *kwargs, const char *format, bool expect_file)
 {
     static char *keywords[] = {"path", "dir_fd", NULL};
     path_arg path = PATH_ARG(false, false);
@@ -679,12 +641,40 @@ remove_entry(PyObject *args, PyObject *kwargs, const char *format, uint32_t kind
     PyObject *result = NULL;
     char full[_PY_PATH_MAX];
     if (dir_fd_unavailable(dir_fd) == 0 && path_complete(&path, full) == 0) {
-        struct n_entry entry;
+        struct _Py_nocturne_entry entry;
         n_result r;
         Py_BEGIN_ALLOW_THREADS
         r = _Py_entry_info(full, &entry);
         if (r >= 0) {
-            r = entry.kind == kind ? n_entry_remove(full, strlen(full)) : -mismatch;
+            if (expect_file && !entry.is_file) {
+                r = -EISDIR;
+            }
+            else if (!expect_file && entry.is_file) {
+                r = -ENOTDIR;
+            }
+            else {
+                if (!expect_file) {
+                    struct _Py_nocturne_entry *kids = NULL;
+                    n_result kc = _Py_folder_list(full, &kids);
+                    PyMem_RawFree(kids);
+                    if (kc > 0) {
+                        r = -ENOTEMPTY;
+                    }
+                    else if (kc < 0) {
+                        r = kc;
+                    }
+                }
+                if (r >= 0) {
+                    n_handle parent = 0;
+                    char leaf[256];
+                    r = _Py_nocturne_store_open_parent(full, N_STORE_ACCESS_WRITE, &parent, leaf);
+                    if (r >= 0) {
+                        struct n_store_name req = {.name = ntext_cstr(leaf)};
+                        r = n_handle_call(parent, N_STORE_REMOVE, &req, sizeof req);
+                        n_handle_close(parent);
+                    }
+                }
+            }
         }
         Py_END_ALLOW_THREADS
         result = r < 0 ? raise_result(r, path.object) : Py_NewRef(Py_None);
@@ -696,23 +686,21 @@ remove_entry(PyObject *args, PyObject *kwargs, const char *format, uint32_t kind
 static PyObject *
 nocturne_rmdir(PyObject *module, PyObject *args, PyObject *kwargs)
 {
-    return remove_entry(args, kwargs, "O&|$O:rmdir", N_KIND_FOLDER, N_ERR_NOT_FOLDER);
+    return remove_entry(args, kwargs, "O&|$O:rmdir", false);
 }
 
 static PyObject *
 nocturne_remove(PyObject *module, PyObject *args, PyObject *kwargs)
 {
-    return remove_entry(args, kwargs, "O&|$O:remove", N_KIND_DOCUMENT, N_ERR_IS_FOLDER);
+    return remove_entry(args, kwargs, "O&|$O:remove", true);
 }
 
 static PyObject *
 nocturne_unlink(PyObject *module, PyObject *args, PyObject *kwargs)
 {
-    return remove_entry(args, kwargs, "O&|$O:unlink", N_KIND_DOCUMENT, N_ERR_IS_FOLDER);
+    return remove_entry(args, kwargs, "O&|$O:unlink", true);
 }
 
-/* rename never replaces an entry (FileExistsError), as on Windows; replace
-   lets a document take the name of another document. */
 static PyObject *
 move_entry(PyObject *args, PyObject *kwargs, const char *format, bool replace)
 {
@@ -729,8 +717,22 @@ move_entry(PyObject *args, PyObject *kwargs, const char *format, bool replace)
         && path_complete(&src, from) == 0 && path_complete(&dst, to) == 0) {
         n_result r;
         Py_BEGIN_ALLOW_THREADS
-        r = replace ? n_entry_replace(from, strlen(from), to, strlen(to))
-                    : n_entry_move(from, strlen(from), to, strlen(to));
+        n_handle sp = 0, dp = 0;
+        char sleaf[256], dleaf[256];
+        r = _Py_nocturne_store_open_parent(from, N_STORE_ACCESS_WRITE, &sp, sleaf);
+        if (r >= 0) {
+            r = _Py_nocturne_store_open_parent(to, N_STORE_ACCESS_WRITE, &dp, dleaf);
+            if (r >= 0) {
+                struct n_store_move req = {
+                    .name = ntext_cstr(sleaf),
+                    .to = dp,
+                    .to_name = ntext_cstr(dleaf),
+                };
+                r = n_handle_call(sp, replace ? N_STORE_REPLACE : N_STORE_MOVE, &req, sizeof req);
+                n_handle_close(dp);
+            }
+            n_handle_close(sp);
+        }
         Py_END_ALLOW_THREADS
         result = r < 0 ? raise_result2(r, src.object, dst.object) : Py_NewRef(Py_None);
     }
@@ -751,25 +753,13 @@ nocturne_replace(PyObject *module, PyObject *args, PyObject *kwargs)
     return move_entry(args, kwargs, "O&O&|$OO:replace", true);
 }
 
-/* 文を書く関数（out text）の結果を NUL で終えて buf に書く。入らなければ ENAMETOOLONG。0 か、errno つきの -1。 */
-static int
-folder_text(n_result (*get)(char *, size_t), char buf[_PY_PATH_MAX])
-{
-    n_result length = get(buf, _PY_PATH_MAX - 1);
-    if (length < 0 || length > _PY_PATH_MAX - 1) {
-        errno = length < 0 ? (int)-length : ENAMETOOLONG;
-        return -1;
-    }
-    buf[length] = '\0';
-    return 0;
-}
-
 static PyObject *
 nocturne_getcwd(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
     char folder[_PY_PATH_MAX];
-    if (folder_text(n_folder, folder) < 0) {
-        return PyErr_SetFromErrno(PyExc_OSError);
+    n_result r = _Py_nocturne_getcwd(folder);
+    if (r < 0) {
+        return raise_result(r, NULL);
     }
     return PyUnicode_DecodeFSDefault(folder);
 }
@@ -778,8 +768,9 @@ static PyObject *
 nocturne_getcwdb(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
     char folder[_PY_PATH_MAX];
-    if (folder_text(n_folder, folder) < 0) {
-        return PyErr_SetFromErrno(PyExc_OSError);
+    n_result r = _Py_nocturne_getcwd(folder);
+    if (r < 0) {
+        return raise_result(r, NULL);
     }
     return PyBytes_FromString(folder);
 }
@@ -793,14 +784,11 @@ nocturne_chdir(PyObject *module, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     PyObject *result = NULL;
-    char full[_PY_PATH_MAX];
-    if (path_complete(&path, full) == 0) {
-        n_result r;
-        Py_BEGIN_ALLOW_THREADS
-        r = n_folder_set(full, strlen(full));
-        Py_END_ALLOW_THREADS
-        result = r < 0 ? raise_result(r, path.object) : Py_NewRef(Py_None);
-    }
+    n_result r;
+    Py_BEGIN_ALLOW_THREADS
+    r = _Py_nocturne_chdir(path.narrow);
+    Py_END_ALLOW_THREADS
+    result = r < 0 ? raise_result(r, path.object) : Py_NewRef(Py_None);
     path_clear(&path);
     return result;
 }
@@ -834,7 +822,6 @@ nocturne_access(PyObject *module, PyObject *args, PyObject *kwargs)
     return result;
 }
 
-/* The wall time in ns that utime's times or ns gives as the modified time. */
 static int
 utime_modified(PyObject *times, PyObject *ns, int64_t *wall)
 {
@@ -871,7 +858,6 @@ utime_modified(PyObject *times, PyObject *ns, int64_t *wall)
     return 0;
 }
 
-/* C: keeps one time: the modified time is the last of the times given. */
 static PyObject *
 nocturne_utime(PyObject *module, PyObject *args, PyObject *kwargs)
 {
@@ -889,7 +875,12 @@ nocturne_utime(PyObject *module, PyObject *args, PyObject *kwargs)
     if (dir_fd_unavailable(dir_fd) == 0 && utime_modified(times, ns, &wall) == 0 && path_complete(&path, full) == 0) {
         n_result r;
         Py_BEGIN_ALLOW_THREADS
-        r = n_entry_set_modified(full, strlen(full), wall);
+        n_handle h = 0;
+        r = _Py_nocturne_store_open(full, N_STORE_ACCESS_WRITE, &h);
+        if (r >= 0) {
+            r = n_handle_call(h, N_STORE_SET_MODIFIED, &wall, sizeof wall);
+            n_handle_close(h);
+        }
         Py_END_ALLOW_THREADS
         result = r < 0 ? raise_result(r, path.object) : Py_NewRef(Py_None);
     }
@@ -922,14 +913,11 @@ nocturne_truncate(PyObject *module, PyObject *args, PyObject *kwargs)
     else if (path_complete(&path, full) == 0) {
         n_result r;
         Py_BEGIN_ALLOW_THREADS
-        n_document document;
-        r = n_document_open(full, strlen(full), N_DOCUMENT_ACCESS_EDIT, &document);
+        n_handle h = 0;
+        r = _Py_nocturne_store_open(full, N_STORE_ACCESS_WRITE, &h);
         if (r >= 0) {
-            r = n_document_set_size(document, (uint64_t)length);
-            n_result closed = n_handle_close((n_handle){document.handle});
-            if (r >= 0) {
-                r = closed;
-            }
+            r = cmd_store_set_size(h, (uint64_t)length);
+            n_handle_close(h);
         }
         Py_END_ALLOW_THREADS
         result = r < 0 ? raise_result(r, path.object) : Py_NewRef(Py_None);
@@ -938,13 +926,24 @@ nocturne_truncate(PyObject *module, PyObject *args, PyObject *kwargs)
     return result;
 }
 
-/* ---- descriptors ---- */
+/* ---- 記述子 ---- */
 
 static int
 fd_argument(PyObject *arg, int *fd)
 {
     *fd = PyLong_AsInt(arg);
     return *fd == -1 && PyErr_Occurred() ? -1 : 0;
+}
+
+static int
+handle_argument(PyObject *arg, n_handle *h)
+{
+    long long v = PyLong_AsLongLong(arg);
+    if (v == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    *h = (n_handle)v;
+    return 0;
 }
 
 static PyObject *
@@ -1131,24 +1130,23 @@ nocturne_dup2(PyObject *module, PyObject *args, PyObject *kwargs)
     return r < 0 ? PyErr_SetFromErrno(PyExc_OSError) : PyLong_FromLong(r);
 }
 
-/* A channel's two ends: one to read, one to write. */
 static PyObject *
 nocturne_pipe(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
-    n_channel read_end, write_end;
-    n_result r = n_channel_pair(&write_end, &read_end);
+    n_handle read_end = 0, write_end = 0;
+    n_result r = n_channel_create(_Py_nocturne_job(), &write_end, &read_end);
     if (r < 0) {
         return raise_result(r, NULL);
     }
-    int read_fd = _Py_fd_adopt(read_end.handle, 1, 0);
+    int read_fd = _Py_fd_adopt(read_end, 1, 0);
     if (read_fd < 0) {
-        n_handle_close((n_handle){read_end.handle});
-        n_handle_close((n_handle){write_end.handle});
+        n_handle_close(read_end);
+        n_handle_close(write_end);
         return PyErr_SetFromErrno(PyExc_OSError);
     }
-    int write_fd = _Py_fd_adopt(write_end.handle, 0, 1);
+    int write_fd = _Py_fd_adopt(write_end, 0, 1);
     if (write_fd < 0) {
-        n_handle_close((n_handle){write_end.handle});
+        n_handle_close(write_end);
         _Py_fd_close(read_fd);
         return PyErr_SetFromErrno(PyExc_OSError);
     }
@@ -1194,24 +1192,17 @@ nocturne_get_terminal_size(PyObject *module, PyObject *args)
     if (!PyArg_ParseTuple(args, "|i:get_terminal_size", &fd)) {
         return NULL;
     }
-    int32_t h = _Py_fd_handle(fd);
-    if (h < 0) {
+    int tty = _Py_fd_isatty(fd);
+    if (tty <= 0) {
+        errno = tty < 0 ? errno : ENOTTY;
         return PyErr_SetFromErrno(PyExc_OSError);
-    }
-    struct n_terminal_grid size;
-    n_result r;
-    Py_BEGIN_ALLOW_THREADS
-    r = n_terminal_size((n_handle){h}, &size);
-    Py_END_ALLOW_THREADS
-    if (r < 0) {
-        return raise_result(r, NULL);
     }
     PyObject *v = PyStructSequence_New(get_state(module)->TerminalSizeType);
     if (v == NULL) {
         return NULL;
     }
-    PyObject *columns = PyLong_FromUnsignedLong(size.columns);
-    PyObject *lines = PyLong_FromUnsignedLong(size.rows);
+    PyObject *columns = PyLong_FromLong(100);
+    PyObject *lines = PyLong_FromLong(32);
     PyStructSequence_SET_ITEM(v, 0, columns);
     PyStructSequence_SET_ITEM(v, 1, lines);
     if (columns == NULL || lines == NULL) {
@@ -1227,8 +1218,8 @@ typedef struct {
     PyObject_HEAD
     PyObject *name;
     PyObject *path;
-    PyObject *stat;               /* made by the first stat() */
-    struct n_entry entry;
+    PyObject *stat;
+    struct _Py_nocturne_entry entry;
 } DirEntry;
 
 static void
@@ -1255,7 +1246,6 @@ DirEntry_fspath(PyObject *op, PyObject *Py_UNUSED(ignored))
     return Py_NewRef(((DirEntry *)op)->path);
 }
 
-/* follow_symlinks is taken and changes nothing: Nocturne has no links. */
 static int
 DirEntry_follow(PyObject *args, PyObject *kwargs, const char *format)
 {
@@ -1270,7 +1260,7 @@ DirEntry_is_dir(PyObject *op, PyObject *args, PyObject *kwargs)
     if (DirEntry_follow(args, kwargs, "|$p:is_dir") < 0) {
         return NULL;
     }
-    return PyBool_FromLong(((DirEntry *)op)->entry.kind == N_KIND_FOLDER);
+    return PyBool_FromLong(!((DirEntry *)op)->entry.is_file);
 }
 
 static PyObject *
@@ -1279,7 +1269,7 @@ DirEntry_is_file(PyObject *op, PyObject *args, PyObject *kwargs)
     if (DirEntry_follow(args, kwargs, "|$p:is_file") < 0) {
         return NULL;
     }
-    return PyBool_FromLong(((DirEntry *)op)->entry.kind == N_KIND_DOCUMENT);
+    return PyBool_FromLong(((DirEntry *)op)->entry.is_file);
 }
 
 static PyObject *
@@ -1294,7 +1284,6 @@ DirEntry_is_junction(PyObject *op, PyObject *Py_UNUSED(ignored))
     Py_RETURN_FALSE;
 }
 
-/* What the folder's listing said of the entry. */
 static PyObject *
 DirEntry_stat(PyObject *op, PyObject *args, PyObject *kwargs)
 {
@@ -1325,13 +1314,13 @@ static PyMemberDef DirEntry_members[] = {
 };
 
 static PyMethodDef DirEntry_methods[] = {
-    {"is_dir", _PyCFunction_CAST(DirEntry_is_dir), METH_VARARGS | METH_KEYWORDS, "Return True if the entry is a folder."},
+    {"is_dir", _PyCFunction_CAST(DirEntry_is_dir), METH_VARARGS | METH_KEYWORDS, "Return True if the entry is a node."},
     {"is_file", _PyCFunction_CAST(DirEntry_is_file), METH_VARARGS | METH_KEYWORDS,
-     "Return True if the entry is a document."},
-    {"is_symlink", DirEntry_is_symlink, METH_NOARGS, "Return False: Nocturne has no links."},
+     "Return True if the entry is a file."},
+    {"is_symlink", DirEntry_is_symlink, METH_NOARGS, "Return False: Nocturne has no symlinks."},
     {"is_junction", DirEntry_is_junction, METH_NOARGS, "Return False: Nocturne has no junctions."},
     {"stat", _PyCFunction_CAST(DirEntry_stat), METH_VARARGS | METH_KEYWORDS, "Return stat_result for the entry."},
-    {"inode", DirEntry_inode, METH_NOARGS, "Return the entry's identifier on C:."},
+    {"inode", DirEntry_inode, METH_NOARGS, "Return the entry's node_id."},
     {"__fspath__", DirEntry_fspath, METH_NOARGS, "Return the file system path representation of the object."},
     {"__class_getitem__", Py_GenericAlias, METH_O | METH_CLASS, "See PEP 585"},
     {NULL}
@@ -1354,23 +1343,17 @@ static PyType_Spec DirEntry_spec = {
 
 typedef struct {
     PyObject_HEAD
-    path_arg path;                /* what scandir was given */
-    char *folder;                 /* its complete path */
-    struct n_entry *batch;
-    Py_ssize_t batch_at, batch_count;
-    uint64_t next;                /* the index of the next entry to list */
-    bool last;                    /* the batch is the folder's last */
+    path_arg path;
+    struct _Py_nocturne_entry *entries;
+    Py_ssize_t at, count;
 } ScandirIterator;
 
 static void
 ScandirIterator_close_impl(ScandirIterator *it)
 {
-    PyMem_Free(it->batch);
-    PyMem_Free(it->folder);
-    it->batch = NULL;
-    it->folder = NULL;
-    it->batch_at = it->batch_count = 0;
-    it->last = true;
+    PyMem_RawFree(it->entries);
+    it->entries = NULL;
+    it->at = it->count = 0;
 }
 
 static void
@@ -1384,32 +1367,6 @@ ScandirIterator_dealloc(PyObject *op)
     Py_DECREF(type);
 }
 
-/* Lists the folder's next batch. */
-static int
-ScandirIterator_list(ScandirIterator *it)
-{
-    n_result r;
-    Py_BEGIN_ALLOW_THREADS
-    for (int i = 0; i < SCANDIR_BATCH; i++) {
-        it->batch[i].bytes = sizeof it->batch[i];
-    }
-    r = n_folder_list(it->folder, strlen(it->folder), it->batch, SCANDIR_BATCH, sizeof *it->batch, it->next);
-    Py_END_ALLOW_THREADS
-    if (r < 0) {
-        ScandirIterator_close_impl(it);
-        raise_result(r, it->path.object);
-        return -1;
-    }
-    /* r は next から後の項の全部の数で、書いたのは束に入る分 */
-    n_result written = r < SCANDIR_BATCH ? r : SCANDIR_BATCH;
-    it->next += (uint64_t)written;
-    it->batch_at = 0;
-    it->batch_count = (Py_ssize_t)written;
-    it->last = r <= SCANDIR_BATCH;
-    return 0;
-}
-
-/* The DirEntry's path: the name joined to what scandir was given. */
 static PyObject *
 ScandirIterator_entry_path(ScandirIterator *it, const char *name)
 {
@@ -1436,35 +1393,28 @@ static PyObject *
 ScandirIterator_iternext(PyObject *op)
 {
     ScandirIterator *it = (ScandirIterator *)op;
-    for (;;) {
-        if (it->batch_at < it->batch_count) {
-            const struct n_entry *e = &it->batch[it->batch_at++];
-            nocturne_state *state = type_state(op);
-            if (state == NULL) {
-                return NULL;
-            }
-            DirEntry *entry = PyObject_New(DirEntry, state->DirEntryType);
-            if (entry == NULL) {
-                return NULL;
-            }
-            entry->stat = NULL;
-            entry->entry = *e;
-            entry->name = path_name(&it->path, e->name, strlen(e->name));
-            entry->path = entry->name ? ScandirIterator_entry_path(it, e->name) : NULL;
-            if (entry->path == NULL) {
-                Py_DECREF(entry);
-                return NULL;
-            }
-            return (PyObject *)entry;
-        }
-        if (it->last) {
-            ScandirIterator_close_impl(it);
-            return NULL;
-        }
-        if (ScandirIterator_list(it) < 0) {
-            return NULL;
-        }
+    if (it->at >= it->count) {
+        ScandirIterator_close_impl(it);
+        return NULL;
     }
+    const struct _Py_nocturne_entry *e = &it->entries[it->at++];
+    nocturne_state *state = type_state(op);
+    if (state == NULL) {
+        return NULL;
+    }
+    DirEntry *entry = PyObject_New(DirEntry, state->DirEntryType);
+    if (entry == NULL) {
+        return NULL;
+    }
+    entry->stat = NULL;
+    entry->entry = *e;
+    entry->name = path_name(&it->path, e->name, strlen(e->name));
+    entry->path = entry->name ? ScandirIterator_entry_path(it, e->name) : NULL;
+    if (entry->path == NULL) {
+        Py_DECREF(entry);
+        return NULL;
+    }
+    return (PyObject *)entry;
 }
 
 static PyObject *
@@ -1519,32 +1469,32 @@ nocturne_scandir(PyObject *module, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     it->path = (path_arg)PATH_ARG(true, false);
-    it->folder = NULL;
-    it->batch = NULL;
-    it->batch_at = it->batch_count = 0;
-    it->next = 0;
-    it->last = true;
+    it->entries = NULL;
+    it->at = it->count = 0;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O&:scandir", keywords, path_converter, &it->path)) {
         Py_DECREF(it);
         return NULL;
     }
-    it->folder = PyMem_Malloc(_PY_PATH_MAX);
-    it->batch = PyMem_Malloc(SCANDIR_BATCH * sizeof *it->batch);
-    if (it->folder == NULL || it->batch == NULL) {
-        Py_DECREF(it);
-        return PyErr_NoMemory();
-    }
-    if (path_complete(&it->path, it->folder) < 0 || ScandirIterator_list(it) < 0) {
+    char folder[_PY_PATH_MAX];
+    if (path_complete(&it->path, folder) < 0) {
         Py_DECREF(it);
         return NULL;
     }
+    n_result count;
+    Py_BEGIN_ALLOW_THREADS
+    count = _Py_folder_list(folder, &it->entries);
+    Py_END_ALLOW_THREADS
+    if (count < 0) {
+        raise_result(count, it->path.object);
+        Py_DECREF(it);
+        return NULL;
+    }
+    it->count = (Py_ssize_t)count;
     return (PyObject *)it;
 }
 
-/* ---- apps ---- */
+/* ---- プロセス起動・待機（N_COMMAND_START_SCHEMA / _PY_START_SCHEMA） ---- */
 
-/* The bytes of each item of a sequence of str, bytes or os.PathLike, in a new
-   list, and a NULL-ended array of pointers into them. */
 static const char **
 string_array(PyObject *seq, const char *what, PyObject **keep, uint32_t *count)
 {
@@ -1580,126 +1530,7 @@ fail:
     return NULL;
 }
 
-/* 文の並びを、各文の後ろに 0 の byte を置いて一つの文に詰める（PyMem_RawMalloc）。NULL は記憶が足りない。 */
-static char *
-pack_strings(const char *const *strings, uint32_t count, size_t *bytes)
-{
-    size_t total = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        total += strlen(strings[i]) + 1;
-    }
-    char *packed = PyMem_RawMalloc(total > 0 ? total : 1);
-    if (packed == NULL) {
-        return NULL;
-    }
-    size_t at = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        size_t length = strlen(strings[i]) + 1;
-        memcpy(packed + at, strings[i], length);
-        at += length;
-    }
-    *bytes = total;
-    return packed;
-}
-
-/* 完全なパスのプログラムを起動する。standard はアプリの入力、出力、記録の流れの記述子（-1 は無し）。given のハンドルを
-   その順に渡すので、アプリのハンドル i は given[i]（§5）。流れのうちこのアプリの端末へつながるものが、子を端末へつなぐ。
-   アプリのハンドルの番号か、負の n_result を返す。 */
-static n_result
-launch_app(const char *program, const char **arguments, uint32_t argument_count, const char **environment_strings,
-           uint32_t environment_count, const int standard[3], const char *folder, const int32_t *given,
-           uint32_t given_count)
-{
-    n_handle streams[3];
-    for (int i = 0; i < 3; i++) {
-        streams[i].handle = -1;
-        if (standard[i] >= 0) {
-            streams[i].handle = _Py_fd_handle(standard[i]);
-            if (streams[i].handle < 0) {
-                return -N_ERR_NO_HANDLE;
-            }
-        }
-    }
-    size_t arguments_bytes = 0, environment_bytes = 0;
-    char *packed_arguments = pack_strings(arguments, argument_count, &arguments_bytes);
-    char *packed_environment = pack_strings(environment_strings, environment_count, &environment_bytes);
-    n_handle *handles = PyMem_RawMalloc((given_count > 0 ? given_count : 1) * sizeof *handles);
-    n_result r = -N_ERR_NO_MEMORY;
-    if (packed_arguments != NULL && packed_environment != NULL && handles != NULL) {
-        for (uint32_t i = 0; i < given_count; i++) {
-            handles[i].handle = given[i];
-        }
-        struct n_launch launch = {
-            .bytes = sizeof launch,
-            .arguments = packed_arguments,
-            .arguments_bytes = arguments_bytes,
-            .environment = packed_environment,
-            .environment_bytes = environment_bytes,
-            .handles = handles,
-            .handles_count = given_count,
-            .folder = folder,
-            .folder_bytes = strlen(folder),
-            .input = streams[0],
-            .output = streams[1],
-            .log = streams[2],
-            .interrupts = {-1},
-            .identity_grant = {-1},
-            .table = {-1},
-        };
-        launch.terminal = n_launch_terminal(streams[0], streams[1], streams[2]);
-        n_app app;
-        r = n_app_launch(program, strlen(program), &launch, &app);
-        if (r >= 0) {
-            r = app.handle;
-        }
-    }
-    PyMem_RawFree(handles);
-    PyMem_RawFree(packed_environment);
-    PyMem_RawFree(packed_arguments);
-    return r;
-}
-
-enum wait_outcome {
-    WAIT_ENDED,                   /* *end holds how the app ended */
-    WAIT_DEADLINE,
-    WAIT_INTERRUPTED,             /* SIGINT came first */
-    WAIT_FAILED,                  /* *error holds the n_result */
-};
-
-/* Waits for the app's end until deadline. Called without the GIL. */
-static enum wait_outcome
-wait_app(int32_t app, uint64_t deadline, struct n_app_end *end, n_result *error)
-{
-    for (;;) {
-        n_result r;
-        int woke = 1;
-        end->bytes = sizeof *end;
-        if (_PyOS_NocturneInterruptible()) {
-            woke = _PyOS_NocturneWait(app, N_EVENT_APP_ENDED, NULL, 0, deadline);
-            r = n_app_result((n_app){app}, 0, end);
-        }
-        else {
-            r = n_app_result((n_app){app}, deadline, end);
-        }
-        if (r >= 0) {
-            return WAIT_ENDED;
-        }
-        if (r != -N_ERR_NOT_READY && r != -N_ERR_TIMEOUT) {
-            *error = r;
-            return WAIT_FAILED;
-        }
-        if (woke < 0) {
-            return WAIT_INTERRUPTED;
-        }
-        if (n_clock_monotonic() >= deadline) {
-            return WAIT_DEADLINE;
-        }
-    }
-}
-
-/* The handles of a sequence of ints, in a new array: NULL with an exception
-   on failure. */
-static int32_t *
+static n_handle *
 handle_array(PyObject *seq, uint32_t *count)
 {
     PyObject *fast = PySequence_Fast(seq, "handles must be a sequence");
@@ -1707,31 +1538,510 @@ handle_array(PyObject *seq, uint32_t *count)
         return NULL;
     }
     Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
-    int32_t *array = PyMem_Malloc(((size_t)n + 1) * sizeof *array);
+    n_handle *array = PyMem_Malloc(((size_t)n + 1) * sizeof *array);
     if (array == NULL) {
         Py_DECREF(fast);
         PyErr_NoMemory();
         return NULL;
     }
     for (Py_ssize_t i = 0; i < n; i++) {
-        int h = PyLong_AsInt(PySequence_Fast_GET_ITEM(fast, i));
+        long long h = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(fast, i));
         if (h == -1 && PyErr_Occurred()) {
             Py_DECREF(fast);
             PyMem_Free(array);
             return NULL;
         }
-        array[i] = h;
+        array[i] = (n_handle)h;
     }
     Py_DECREF(fast);
     *count = (uint32_t)n;
     return array;
 }
 
-/* _launch(program, arguments, environment, standard, folder, handles=()): the
-   app's handle and its identifier (getpid's in the app). environment None is
-   this app's (putenv's); standard the descriptors for its input, output and
-   log (-1: none); folder None the current one; handles the handles it gets,
-   handle i of the app being handles[i] (negative: none). */
+/* 一般コマンドの stdout / stderr 分離・ファイルリダイレクト用の中継スレッド。 */
+struct out_relay {
+    n_handle rx;
+    n_handle out_h;
+    int out_kind;
+    n_handle err_h;
+    int err_kind;
+};
+
+static void
+relay_deliver(n_handle dst, int dst_kind, const struct n_frame *f, uint64_t fbytes, bool is_err)
+{
+    if (dst <= 0) {
+        return;
+    }
+    if (dst_kind == _PY_FD_CHANNEL) {
+        (void)cmd_channel_send_wait(dst, f, fbytes);
+        return;
+    }
+    if (dst_kind == _PY_FD_FILE) {
+        if (n_frame_is(f, N_COMMAND_TEXT_SCHEMA) && f->payload_bytes >= sizeof(struct n_command_text)) {
+            const struct n_command_text *t = n_frame_payload(f);
+            if (n_frame_slice_fits(f, t->text, 1)) {
+                n_text s = n_frame_text(f, t->text);
+                if (s.byte_len > 0) (void)cmd_store_append(dst, s.utf8_ptr, s.byte_len);
+                if ((t->flags & N_COMMAND_TEXT_NO_NEWLINE) == 0) {
+                    static const char nl = '\n';
+                    (void)cmd_store_append(dst, &nl, 1);
+                }
+            }
+        }
+        else if (n_frame_is(f, N_COMMAND_ERROR_SCHEMA) && f->payload_bytes >= sizeof(struct n_command_error)) {
+            const struct n_command_error *e = n_frame_payload(f);
+            if (n_frame_slice_fits(f, e->message, 1)) {
+                n_text s = n_frame_text(f, e->message);
+                if (s.byte_len > 0) (void)cmd_store_append(dst, s.utf8_ptr, s.byte_len);
+                if (s.byte_len == 0 || s.utf8_ptr[s.byte_len - 1] != '\n') {
+                    static const char nl = '\n';
+                    (void)cmd_store_append(dst, &nl, 1);
+                }
+            }
+        }
+        (void)is_err;
+    }
+}
+
+static void
+out_relay_thread(void *ctx, n_handle self)
+{
+    (void)self;
+    struct out_relay *rel = (struct out_relay *)ctx;
+    struct n_frame *f = NULL;
+    uint64_t cap = 0;
+    for (;;) {
+        n_result r = n_channel_take(rel->rx, true, NULL, &f, &cap);
+        if (r < 0) {
+            break;
+        }
+        if (n_frame_fits(f, (uint64_t)r)) {
+            if (!n_frame_is(f, N_COMMAND_DONE_SCHEMA)) {
+                bool is_err = false;
+                if (n_frame_is(f, N_COMMAND_ERROR_SCHEMA)) {
+                    is_err = true;
+                }
+                else if (n_frame_is(f, N_COMMAND_TEXT_SCHEMA) &&
+                         f->payload_bytes >= sizeof(struct n_command_text)) {
+                    const struct n_command_text *t = n_frame_payload(f);
+                    is_err = (t->flags & N_COMMAND_TEXT_ERROR) != 0;
+                }
+                if (is_err) {
+                    relay_deliver(rel->err_h, rel->err_kind, f, (uint64_t)r, true);
+                }
+                else {
+                    relay_deliver(rel->out_h, rel->out_kind, f, (uint64_t)r, false);
+                }
+            }
+            n_frame_close(f, (uint64_t)r);
+        }
+    }
+    n_free(f);
+    n_handle_close(rel->rx);
+    if (rel->out_h > 0) n_handle_close(rel->out_h);
+    if (rel->err_h > 0 && rel->err_h != rel->out_h) n_handle_close(rel->err_h);
+    free(rel);
+}
+
+/* ファイル入力を一般コマンドの in チャンネルへ流す中継スレッド。 */
+struct in_relay {
+    n_handle file_h;
+    n_handle tx;
+};
+
+static void
+in_relay_thread(void *ctx, n_handle self)
+{
+    (void)self;
+    struct in_relay *rel = (struct in_relay *)ctx;
+    uint8_t buf[16384];
+    uint64_t off = 0;
+    for (;;) {
+        n_result got = cmd_store_read_at(rel->file_h, off, buf, sizeof buf);
+        if (got <= 0) {
+            break;
+        }
+        off += (uint64_t)got;
+        if (_Py_nocturne_channel_send_text(rel->tx, buf, (size_t)got, false) < 0) {
+            break;
+        }
+    }
+    n_handle_close(rel->file_h);
+    n_handle_close(rel->tx);
+    free(rel);
+}
+
+static n_handle
+dup_for_child(n_handle h)
+{
+    if (h <= 0) {
+        return 0;
+    }
+    struct n_frame *f = NULL;
+    uint64_t acc = N_ACCESS_COMMON;
+    if (cmd_handle_query(h, N_TEXT(N_QUERY_TYPE), sizeof(struct n_type_answer), &f) >= 0) {
+        if (n_frame_is(f, N_TYPE_SCHEMA)) {
+            const struct n_type_answer *a = n_frame_payload(f);
+            acc = a->access;
+        }
+        n_free(f);
+    }
+    n_handle dup = 0;
+    if (n_handle_duplicate(h, acc, &dup) < 0) {
+        return 0;
+    }
+    return dup;
+}
+
+static n_result
+launch_app(const char *program, const char **arguments, uint32_t argument_count,
+           const char **environment_strings, uint32_t environment_count,
+           const int standard[3], const char *folder,
+           const n_handle *given, uint32_t given_count, n_handle *proc_out)
+{
+    *proc_out = 0;
+    n_handle prog_node = 0;
+    char prog_leaf[256];
+    n_result r = _Py_nocturne_store_open_parent(program, N_STORE_ACCESS_READ | N_STORE_ACCESS_LAUNCH,
+                                                &prog_node, prog_leaf);
+    if (r < 0) {
+        return r;
+    }
+
+    /* 自分自身（python.NOS）か、引き継ぎハンドルがある場合は _PY_START_SCHEMA を使う */
+    bool is_python_child = (given_count > 0);
+    if (!is_python_child) {
+        const struct n_startup_frame *sf = n_process_startup();
+        if (sf != NULL && sf->program > 0) {
+            struct n_store_info pi, si;
+            if (cmd_store_info(prog_node, &pi, NULL, 0, NULL, 0) >= 0 &&
+                cmd_store_info(sf->program, &si, NULL, 0, NULL, 0) >= 0 &&
+                pi.volume_id == si.volume_id && pi.node_id == si.node_id) {
+                is_python_child = true;
+            }
+        }
+    }
+
+    n_handle cwd_h = 0;
+    r = _Py_nocturne_store_open(folder, N_STORE_ACCESS_READ | N_STORE_ACCESS_WRITE, &cwd_h);
+    if (r < 0) {
+        r = _Py_nocturne_store_open(folder, N_STORE_ACCESS_READ, &cwd_h);
+    }
+    if (r < 0) {
+        n_handle_close(prog_node);
+        return r;
+    }
+
+    n_handle std_h[3] = {0, 0, 0};
+    int std_kind[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        if (standard[i] >= 0) {
+            std_h[i] = _Py_fd_handle(standard[i]);
+            std_kind[i] = _Py_fd_kind(standard[i]);
+            if (std_h[i] <= 0) {
+                n_handle_close(cwd_h);
+                n_handle_close(prog_node);
+                return -N_ERR_NO_HANDLE;
+            }
+        }
+    }
+
+    /* 一般コマンド向けに必要なら出力・入力中継チャンネルを用意 */
+    n_handle child_in = std_h[0];
+    n_handle child_out = std_h[1];
+    n_handle child_err = std_h[2];
+    n_handle owned_temp[4] = {0, 0, 0, 0};
+    int owned_temp_count = 0;
+    struct out_relay *out_rel = NULL;
+    struct in_relay *in_rel = NULL;
+
+    if (!is_python_child) {
+        bool need_out_relay = false;
+        if ((std_h[1] > 0 && std_kind[1] != _PY_FD_CHANNEL) ||
+            (std_h[2] > 0 && std_kind[2] != _PY_FD_CHANNEL) ||
+            (std_h[1] != std_h[2] && (std_h[1] > 0 || std_h[2] > 0))) {
+            need_out_relay = true;
+        }
+        if (need_out_relay) {
+            n_handle rtx = 0, rrx = 0;
+            r = n_channel_create(_Py_nocturne_job(), &rtx, &rrx);
+            if (r < 0) {
+                n_handle_close(cwd_h);
+                n_handle_close(prog_node);
+                return r;
+            }
+            out_rel = calloc(1, sizeof *out_rel);
+            if (out_rel == NULL) {
+                n_handle_close(rtx);
+                n_handle_close(rrx);
+                n_handle_close(cwd_h);
+                n_handle_close(prog_node);
+                return -N_ERR_NO_MEMORY;
+            }
+            out_rel->rx = rrx;
+            out_rel->out_h = dup_for_child(std_h[1]);
+            out_rel->out_kind = std_kind[1];
+            out_rel->err_h = (std_h[2] == std_h[1]) ? out_rel->out_h : dup_for_child(std_h[2]);
+            out_rel->err_kind = std_kind[2];
+            child_out = rtx;
+            owned_temp[owned_temp_count++] = rtx;
+        }
+        if (std_h[0] > 0 && std_kind[0] == _PY_FD_FILE) {
+            n_handle itx = 0, irx = 0;
+            if (n_channel_create(_Py_nocturne_job(), &itx, &irx) >= 0) {
+                in_rel = calloc(1, sizeof *in_rel);
+                if (in_rel != NULL) {
+                    in_rel->file_h = dup_for_child(std_h[0]);
+                    in_rel->tx = itx;
+                    child_in = irx;
+                    owned_temp[owned_temp_count++] = irx;
+                }
+                else {
+                    n_handle_close(itx);
+                    n_handle_close(irx);
+                }
+            }
+        }
+    }
+
+    /* 起動フレームへ添付するハンドル配列を組み立てる（1 始まり添付番号） */
+    uint64_t max_handles = 6 + (uint64_t)given_count;
+    n_handle *handles = PyMem_RawCalloc(max_handles, sizeof *handles);
+    if (handles == NULL) {
+        r = -N_ERR_NO_MEMORY;
+        goto cleanup;
+    }
+    uint64_t hcount = 0;
+    uint64_t cwd_idx = 0, out_idx = 0, err_idx = 0, in_idx = 0, ctrl_idx = 0, vol_idx = 0;
+    handles[hcount++] = cwd_h;
+    cwd_idx = hcount;
+    if (child_out > 0) {
+        handles[hcount++] = child_out;
+        out_idx = hcount;
+    }
+    if (is_python_child && child_err > 0 && child_err != child_out) {
+        handles[hcount++] = child_err;
+        err_idx = hcount;
+    }
+    if (child_in > 0) {
+        handles[hcount++] = child_in;
+        in_idx = hcount;
+    }
+    n_handle ctrl_h = _Py_nocturne_ctrl();
+    if (ctrl_h > 0) {
+        handles[hcount++] = ctrl_h;
+        ctrl_idx = hcount;
+    }
+    n_handle vol_h = _Py_nocturne_volume();
+    if (vol_h > 0) {
+        handles[hcount++] = vol_h;
+        vol_idx = hcount;
+    }
+    uint64_t given_offset = hcount;
+    for (uint32_t i = 0; i < given_count; i++) {
+        handles[hcount++] = given[i];
+    }
+
+    /* arguments[0] はプログラム名、arguments[1..] がコマンド引数 */
+    uint32_t pass_argc = argument_count > 1 ? argument_count - 1 : 0;
+    const char *const *pass_argv = argument_count > 1 ? arguments + 1 : NULL;
+
+    uint64_t extra = align8((uint64_t)pass_argc * sizeof(struct n_command_arg)) + align8(strlen(folder));
+    for (uint32_t i = 0; i < pass_argc; i++) {
+        extra += align8(strlen(pass_argv[i]));
+    }
+    if (is_python_child && environment_count > 0) {
+        extra += align8((uint64_t)environment_count * sizeof(struct n_frame_slice));
+        for (uint32_t i = 0; i < environment_count; i++) {
+            extra += align8(strlen(environment_strings[i]));
+        }
+    }
+
+    struct n_frame_build b;
+    struct n_frame *start_frame = NULL;
+    uint64_t start_bytes = 0;
+    if (is_python_child) {
+        struct _py_start_frame *s = n_frame_build_begin(&b, sizeof *s, extra);
+        if (s == NULL) {
+            r = -N_ERR_NO_MEMORY;
+            goto cleanup;
+        }
+        s->flags = 0;
+        s->cwd = cwd_idx;
+        s->cwd_path = n_frame_build_text(&b, ntext_cstr(folder));
+        s->out = out_idx;
+        s->err = err_idx;
+        s->in = in_idx;
+        s->ctrl = ctrl_idx;
+        s->volume = vol_idx;
+        s->given_offset = given_offset;
+        s->given_count = given_count;
+        if (pass_argc > 0) {
+            struct n_command_arg *ca =
+                n_frame_build_room(&b, (uint64_t)pass_argc * sizeof *ca, pass_argc, &s->args);
+            for (uint32_t i = 0; i < pass_argc; i++) {
+                ca[i].kind = N_COMMAND_ARG_TEXT;
+                ca[i].text = n_frame_build_text(&b, ntext_cstr(pass_argv[i]));
+            }
+        }
+        if (environment_count > 0) {
+            struct n_frame_slice *es =
+                n_frame_build_room(&b, (uint64_t)environment_count * sizeof *es, environment_count, &s->env);
+            for (uint32_t i = 0; i < environment_count; i++) {
+                es[i] = n_frame_build_text(&b, ntext_cstr(environment_strings[i]));
+            }
+        }
+        r = n_frame_build_end(&b, _PY_START_SCHEMA, NULL, 0, &start_frame, &start_bytes);
+    }
+    else {
+        struct n_command_start *s = n_frame_build_begin(&b, sizeof *s, extra);
+        if (s == NULL) {
+            r = -N_ERR_NO_MEMORY;
+            goto cleanup;
+        }
+        s->flags = child_in > 0 ? N_COMMAND_START_PIPE_IN : 0;
+        s->cwd = cwd_idx;
+        s->cwd_path = n_frame_build_text(&b, ntext_cstr(folder));
+        s->out = out_idx;
+        s->in = in_idx;
+        s->ctrl = ctrl_idx;
+        s->volume = vol_idx;
+        if (pass_argc > 0) {
+            struct n_command_arg *ca =
+                n_frame_build_room(&b, (uint64_t)pass_argc * sizeof *ca, pass_argc, &s->args);
+            for (uint32_t i = 0; i < pass_argc; i++) {
+                ca[i].kind = N_COMMAND_ARG_TEXT;
+                ca[i].text = n_frame_build_text(&b, ntext_cstr(pass_argv[i]));
+            }
+        }
+        r = n_frame_build_end(&b, N_COMMAND_START_SCHEMA, NULL, 0, &start_frame, &start_bytes);
+    }
+    if (r < 0) {
+        goto cleanup;
+    }
+
+    struct n_launch launch = {
+        .bytes = sizeof launch,
+        .program = prog_node,
+        .job = _Py_nocturne_job(),
+        .frame = start_frame,
+        .frame_bytes = start_bytes,
+        .handles = handles,
+        .handle_count = hcount,
+        .failure = NULL,
+        .failure_bytes = 0,
+        .image = ntext_cstr(prog_leaf),
+    };
+    r = n_process_launch(&launch, proc_out);
+    n_free(start_frame);
+
+    if (r >= 0) {
+        if (out_rel != NULL) {
+            n_handle th = 0;
+            if (n_thread_create(_Py_nocturne_job(), out_relay_thread, out_rel, 0, &th) >= 0) {
+                n_handle_close(th);
+                out_rel = NULL;
+            }
+        }
+        if (in_rel != NULL) {
+            n_handle th = 0;
+            if (n_thread_create(_Py_nocturne_job(), in_relay_thread, in_rel, 0, &th) >= 0) {
+                n_handle_close(th);
+                in_rel = NULL;
+            }
+        }
+    }
+
+cleanup:
+    for (int i = 0; i < owned_temp_count; i++) {
+        if (owned_temp[i] > 0) n_handle_close(owned_temp[i]);
+    }
+    if (out_rel != NULL) {
+        if (out_rel->rx > 0) n_handle_close(out_rel->rx);
+        if (out_rel->out_h > 0) n_handle_close(out_rel->out_h);
+        if (out_rel->err_h > 0 && out_rel->err_h != out_rel->out_h) n_handle_close(out_rel->err_h);
+        free(out_rel);
+    }
+    if (in_rel != NULL) {
+        if (in_rel->file_h > 0) n_handle_close(in_rel->file_h);
+        if (in_rel->tx > 0) n_handle_close(in_rel->tx);
+        free(in_rel);
+    }
+    PyMem_RawFree(handles);
+    n_handle_close(cwd_h);
+    n_handle_close(prog_node);
+    return r;
+}
+
+enum wait_outcome {
+    WAIT_ENDED,
+    WAIT_DEADLINE,
+    WAIT_INTERRUPTED,
+    WAIT_FAILED,
+};
+
+static n_result
+query_process_end(n_handle proc, struct n_process_end *out)
+{
+    struct n_frame *f = NULL;
+    n_result r = cmd_handle_query(proc, N_TEXT(N_PROCESS_QUERY_END), sizeof(struct n_process_end), &f);
+    if (r < 0) {
+        return r;
+    }
+    if (!n_frame_is(f, N_PROCESS_END_SCHEMA)) {
+        n_free(f);
+        return -N_ERR_CORRUPT;
+    }
+    memcpy(out, n_frame_payload(f), sizeof *out);
+    n_free(f);
+    return 0;
+}
+
+static enum wait_outcome
+wait_app(n_handle proc, uint64_t deadline, struct n_process_end *end, n_result *error)
+{
+    for (;;) {
+        n_result r = query_process_end(proc, end);
+        if (r >= 0) {
+            return WAIT_ENDED;
+        }
+        if (r != -N_ERR_NOT_READY) {
+            *error = r;
+            return WAIT_FAILED;
+        }
+        if (deadline == 0 || (deadline != N_CLOCK_NEVER && n_clock_monotonic() >= deadline)) {
+            return WAIT_DEADLINE;
+        }
+        int woke = _PyOS_NocturneWait(proc, N_PROCESS_ENDED, NULL, 0, deadline);
+        if (woke < 0) {
+            return WAIT_INTERRUPTED;
+        }
+        if (woke == 0) {
+            if (query_process_end(proc, end) >= 0) {
+                return WAIT_ENDED;
+            }
+            return WAIT_DEADLINE;
+        }
+    }
+}
+
+static uint64_t
+query_process_number(n_handle proc)
+{
+    struct n_frame *f = NULL;
+    if (cmd_handle_query(proc, N_TEXT(N_PROCESS_QUERY_INFO), sizeof(struct n_process_info), &f) < 0) {
+        return 0;
+    }
+    uint64_t num = 0;
+    if (n_frame_is(f, N_PROCESS_INFO_SCHEMA)) {
+        const struct n_process_info *info = n_frame_payload(f);
+        num = info->number;
+    }
+    n_free(f);
+    return num;
+}
+
 static PyObject *
 nocturne__launch(PyObject *module, PyObject *args)
 {
@@ -1744,7 +2054,7 @@ nocturne__launch(PyObject *module, PyObject *args)
     }
     PyObject *result = NULL, *keep_arguments = NULL, *keep_environment = NULL;
     const char **argv = NULL, **envp = NULL;
-    int32_t *given = NULL;
+    n_handle *given = NULL;
     uint32_t argc = 0, envc = 0, given_count = 0;
     if (handles_object != NULL) {
         given = handle_array(handles_object, &given_count);
@@ -1774,19 +2084,19 @@ nocturne__launch(PyObject *module, PyObject *args)
     if (envp == NULL) {
         goto done;
     }
-    n_result app;
+    n_handle proc = 0;
+    n_result lr;
     Py_BEGIN_ALLOW_THREADS
-    app = launch_app(path, argv, argc, envp, envc, standard, cwd, given, given_count);
+    lr = launch_app(path, argv, argc, envp, envc, standard, cwd, given, given_count, &proc);
     Py_END_ALLOW_THREADS
-    if (app < 0) {
-        raise_result(app, program.object);
+    if (lr < 0) {
+        raise_result(lr, program.object);
     }
     else {
-        uint64_t id = 0;
-        n_app_id((n_app){(int32_t)app}, &id);
-        result = Py_BuildValue("(iL)", (int)app, (long long)id);
+        uint64_t id = query_process_number(proc);
+        result = Py_BuildValue("(LL)", (long long)proc, (long long)id);
         if (result == NULL) {
-            n_handle_close((n_handle){(int32_t)app});
+            n_handle_close(proc);
         }
     }
 done:
@@ -1800,35 +2110,26 @@ done:
     return result;
 }
 
-/* Python's returncode (subprocess, os.system): 0 for success, the code the
-   program ended itself with, or a negated signal number for a program that
-   did not. A Nocturne app that did not end itself gets the ISO C signal of
-   the condition that ended it (N3220 7.14 paragraph 3): an abort is SIGABRT,
-   an erroneous arithmetic operation SIGFPE, an invalid instruction or a call
-   from outside the entry image SIGILL, any other fault and a stack run out
-   SIGSEGV (an invalid access to storage), a stop SIGTERM (a termination
-   request). os.app_end says exactly how it ended. */
 static int
-returncode_of(const struct n_app_end *end)
+returncode_of(const struct n_process_end *end)
 {
     switch (end->kind) {
-    case N_APP_END_KIND_EXITED:
-        return end->exited.code;
-    case N_APP_END_KIND_ABORTED:
+    case N_PROCESS_EXITED:
+        return (int)end->code;
+    case N_PROCESS_ABORTED:
         return -SIGABRT;
-    case N_APP_END_KIND_FAULT:
-        /* AMD64 APM Vol. 2, Table 8-1 */
-        switch (end->fault.vector) {
-        case 0: case 4: case 16: case 19:   /* #DE, #OF, #MF, #XF */
+    case N_PROCESS_FAULTED:
+        switch (end->exception) {
+        case 0: case 4: case 16: case 19:
             return -SIGFPE;
-        case 1: case 3: case 6: case 7:     /* #DB, #BP, #UD, #NM */
+        case 1: case 3: case 6: case 7:
             return -SIGILL;
         default:
             return -SIGSEGV;
         }
-    case N_APP_END_KIND_FOREIGN_CALL:
+    case N_PROCESS_FOREIGN_CALL:
         return -SIGILL;
-    case N_APP_END_KIND_RESOURCE:
+    case N_PROCESS_EXHAUSTED:
         return -SIGSEGV;
     default:
         return -SIGTERM;
@@ -1838,94 +2139,94 @@ returncode_of(const struct n_app_end *end)
 /* ---- app_end ---- */
 
 static PyStructSequence_Field app_end_fields[] = {
-    {"kind", "how the app ended: 'exited', 'aborted', 'fault', 'resource', 'foreign_call' or 'stopped'"},
-    {"returncode", "subprocess's returncode: the code when it exited, else the negated ISO C signal of its end"},
-    {"code", "the code the program ended itself with (exited)"},
-    {"thread", "the thread that ended it (aborted, fault, resource, foreign_call)"},
-    {"instruction", "the instruction's address (fault, resource, foreign_call), or the abort's caller (aborted)"},
-    {"cpu", "the CPU the thread ran on (fault, resource, foreign_call)"},
-    {"address", "the address the thread touched (fault: a page fault, resource)"},
-    {"vector", "the CPU exception's number (fault)"},
-    {"error", "the CPU exception's error code (fault)"},
-    {"resource", "the resource the thread ran out of: 'stack' (resource)"},
-    {"call", "the number of the call from outside the entry image (foreign_call)"},
-    {"reason", "why it was stopped: 'asked', 'session' or 'power' (stopped)"},
-    {"stopped_by", "the identifier of the app that stopped it, 0 for the system (stopped)"},
-    {"stopped_by_program", "the program of the app that stopped it (stopped)"},
-    {"text", "how it ended, in words"},
+    {"kind", "how the process ended"},
+    {"returncode", "subprocess returncode"},
+    {"code", "exit code (exited)"},
+    {"thread", "thread number"},
+    {"instruction", "instruction address"},
+    {"cpu", "CPU index"},
+    {"address", "fault/exhausted address"},
+    {"vector", "CPU exception vector"},
+    {"error", "CPU exception error code"},
+    {"resource", "exhausted resource name"},
+    {"call", "foreign call number"},
+    {"reason", "stop reason"},
+    {"stopped_by", "node_id of stopping program"},
+    {"stopped_by_program", "empty on current ABI"},
+    {"text", "human-readable summary"},
     {NULL}
 };
 #define APP_END_FIELDS 15
 
 static PyStructSequence_Desc app_end_desc = {
     "os.app_end",
-    "app_end: how an app ended (struct n_app_end of common/abi.h).\n\n"
-    "As a tuple: (kind, returncode). The other attributes are None where the\n"
-    "kind gives them no value.",
+    "app_end: how a Nocturne process ended (struct n_process_end).",
     app_end_fields,
     2
 };
 
 static PyObject *
-app_end_make(nocturne_state *state, const struct n_app_end *end)
+app_end_make(nocturne_state *state, const struct n_process_end *end)
 {
-    static const char *const kinds[] = {
-        [N_APP_END_KIND_EXITED] = "exited", [N_APP_END_KIND_ABORTED] = "aborted", [N_APP_END_KIND_FAULT] = "fault",
-        [N_APP_END_KIND_RESOURCE] = "resource", [N_APP_END_KIND_FOREIGN_CALL] = "foreign_call", [N_APP_END_KIND_STOPPED] = "stopped",
-    };
-    static const char *const reasons[] = {
-        [N_APP_STOP_REASON_ASKED] = "asked", [N_APP_STOP_REASON_SESSION] = "session", [N_APP_STOP_REASON_POWER] = "power",
-    };
+    const char *kind_str = "unknown";
+    switch (end->kind) {
+    case N_PROCESS_EXITED: kind_str = "exited"; break;
+    case N_PROCESS_ABORTED: kind_str = "aborted"; break;
+    case N_PROCESS_FAULTED: kind_str = "fault"; break;
+    case N_PROCESS_EXHAUSTED: kind_str = "resource"; break;
+    case N_PROCESS_FOREIGN_CALL: kind_str = "foreign_call"; break;
+    case N_PROCESS_STOPPED: kind_str = "stopped"; break;
+    default: break;
+    }
     PyObject *items[APP_END_FIELDS] = {NULL};
     int failed = 0;
 #define PUT(i, value) (failed |= (items[i] = (value)) == NULL)
-    const struct n_app_place *at = NULL;
     char text[256];
-    n_result written = n_app_end_text(end, text, sizeof text);
-    size_t length = written < 0 ? 0 : (size_t)written < sizeof text ? (size_t)written : sizeof text;
-    PUT(0, PyUnicode_FromString(end->kind < Py_ARRAY_LENGTH(kinds) && kinds[end->kind] ? kinds[end->kind] : "unknown"));
+    snprintf(text, sizeof text, "%s (code=%lld)", kind_str, (long long)returncode_of(end));
+    PUT(0, PyUnicode_FromString(kind_str));
     PUT(1, PyLong_FromLong(returncode_of(end)));
     switch (end->kind) {
-    case N_APP_END_KIND_EXITED:
-        PUT(2, PyLong_FromLong(end->exited.code));
+    case N_PROCESS_EXITED:
+        PUT(2, PyLong_FromLongLong(end->code));
         break;
-    case N_APP_END_KIND_ABORTED:
-        PUT(3, PyLong_FromLongLong(end->aborted.thread));
-        PUT(4, PyLong_FromUnsignedLongLong(end->aborted.from));
+    case N_PROCESS_ABORTED:
+        PUT(3, PyLong_FromUnsignedLongLong(end->thread));
+        PUT(4, PyLong_FromUnsignedLongLong(end->address));
         break;
-    case N_APP_END_KIND_FAULT:
-        at = &end->fault.at;
-        PUT(6, PyLong_FromUnsignedLongLong(end->fault.address));
-        PUT(7, PyLong_FromUnsignedLong(end->fault.vector));
-        PUT(8, PyLong_FromUnsignedLongLong(end->fault.error));
+    case N_PROCESS_FAULTED:
+        PUT(3, PyLong_FromUnsignedLongLong(end->thread));
+        PUT(4, PyLong_FromUnsignedLongLong(end->pc));
+        PUT(5, PyLong_FromUnsignedLongLong(end->cpu));
+        PUT(6, PyLong_FromUnsignedLongLong(end->address));
+        PUT(7, PyLong_FromUnsignedLongLong(end->exception));
+        PUT(8, PyLong_FromUnsignedLongLong(end->error));
         break;
-    case N_APP_END_KIND_RESOURCE:
-        at = &end->resource.at;
-        PUT(6, PyLong_FromUnsignedLongLong(end->resource.address));
-        if (end->resource.resource == N_APP_RESOURCE_STACK) {
-            PUT(9, PyUnicode_FromString("stack"));
-        }
+    case N_PROCESS_EXHAUSTED:
+        PUT(3, PyLong_FromUnsignedLongLong(end->thread));
+        PUT(4, PyLong_FromUnsignedLongLong(end->pc));
+        PUT(5, PyLong_FromUnsignedLongLong(end->cpu));
+        PUT(6, PyLong_FromUnsignedLongLong(end->address));
+        PUT(9, PyUnicode_FromString(end->resource == N_RESOURCE_STACK ? "stack" : "memory"));
         break;
-    case N_APP_END_KIND_FOREIGN_CALL:
-        at = &end->foreign_call.at;
-        PUT(10, PyLong_FromUnsignedLongLong(end->foreign_call.call));
+    case N_PROCESS_FOREIGN_CALL:
+        PUT(3, PyLong_FromUnsignedLongLong(end->thread));
+        PUT(4, PyLong_FromUnsignedLongLong(end->pc));
+        PUT(5, PyLong_FromUnsignedLongLong(end->cpu));
+        PUT(10, PyLong_FromUnsignedLongLong(end->call));
         break;
-    case N_APP_END_KIND_STOPPED: {
-        const struct n_app_stopped *s = &end->stopped;
-        PUT(11, PyUnicode_FromString(s->reason < Py_ARRAY_LENGTH(reasons) && reasons[s->reason] ? reasons[s->reason]
-                                                                                              : "unknown"));
-        PUT(12, PyLong_FromLongLong(s->by_app));
-        PUT(13, PyUnicode_DecodeUTF8(s->by_program, (Py_ssize_t)strnlen(s->by_program, sizeof s->by_program),
-                                     "replace"));
+    case N_PROCESS_STOPPED: {
+        const char *rs = end->stop == N_STOP_TERMINATED ? "asked"
+                         : end->stop == N_STOP_JOB ? "job"
+                         : end->stop == N_STOP_POWER ? "power" : "unknown";
+        PUT(11, PyUnicode_FromString(rs));
+        PUT(12, PyLong_FromUnsignedLongLong(end->by_node));
+        PUT(13, PyUnicode_FromString(""));
         break;
     }
+    default:
+        break;
     }
-    if (at != NULL) {
-        PUT(3, PyLong_FromLongLong(at->thread));
-        PUT(4, PyLong_FromUnsignedLongLong(at->address));
-        PUT(5, PyLong_FromUnsignedLong(at->cpu));
-    }
-    PUT(14, PyUnicode_DecodeUTF8(text, (Py_ssize_t)length, "replace"));
+    PUT(14, PyUnicode_FromString(text));
 #undef PUT
     PyObject *v = failed ? NULL : PyStructSequence_New(state->AppEndType);
     for (int i = 0; i < APP_END_FIELDS; i++) {
@@ -1939,30 +2240,30 @@ app_end_make(nocturne_state *state, const struct n_app_end *end)
     return v;
 }
 
-/* _wait(app, timeout=None): how the app ended (os.app_end), or None when
-   timeout seconds passed first. Ctrl+C ends the wait with KeyboardInterrupt. */
 static PyObject *
 nocturne__wait(PyObject *module, PyObject *args)
 {
-    int app;
+    long long app_val;
     PyObject *timeout = Py_None;
-    if (!PyArg_ParseTuple(args, "i|O:_wait", &app, &timeout)) {
+    if (!PyArg_ParseTuple(args, "L|O:_wait", &app_val, &timeout)) {
         return NULL;
     }
+    n_handle proc = (n_handle)app_val;
     uint64_t deadline = N_CLOCK_NEVER;
     if (timeout != Py_None) {
         PyTime_t ns;
         if (_PyTime_FromSecondsObject(&ns, timeout, _PyTime_ROUND_TIMEOUT) < 0) {
             return NULL;
         }
-        deadline = ns <= 0 ? n_clock_monotonic() : n_clock_after((uint64_t)ns);
+        deadline = ns <= 0 ? 0 : n_clock_after((uint64_t)ns);
     }
     for (;;) {
-        struct n_app_end end = {.bytes = sizeof end};
+        struct n_process_end end;
+        memset(&end, 0, sizeof end);
         n_result error = 0;
         enum wait_outcome outcome;
         Py_BEGIN_ALLOW_THREADS
-        outcome = wait_app(app, deadline, &end, &error);
+        outcome = wait_app(proc, deadline, &end, &error);
         Py_END_ALLOW_THREADS
         switch (outcome) {
         case WAIT_ENDED:
@@ -1980,31 +2281,61 @@ nocturne__wait(PyObject *module, PyObject *args)
     }
 }
 
-/* _stop(app): stops the app and every app it launched. */
 static PyObject *
 nocturne__stop(PyObject *module, PyObject *arg)
 {
-    int app;
-    if (fd_argument(arg, &app) < 0) {
+    n_handle proc;
+    if (handle_argument(arg, &proc) < 0) {
         return NULL;
     }
-    n_result r = n_app_stop((n_app){app}, N_APP_STOP_OPTIONS_TREE);
+    n_result r = n_handle_call(proc, N_PROCESS_TERMINATE, NULL, 0);
     return r < 0 ? raise_result(r, NULL) : Py_NewRef(Py_None);
 }
 
 static PyObject *
 nocturne__handle_close(PyObject *module, PyObject *arg)
 {
-    int h;
-    if (fd_argument(arg, &h) < 0) {
+    n_handle h;
+    if (handle_argument(arg, &h) < 0) {
         return NULL;
     }
-    n_result r = n_handle_close((n_handle){h});
+    if (h <= 0) {
+        Py_RETURN_NONE;
+    }
+    n_result r = n_handle_close(h);
     return r < 0 ? raise_result(r, NULL) : Py_NewRef(Py_None);
 }
 
-/* _app_open(id): a handle of the running app of identifier id, one this app
-   may touch (§13): it reports N_EVENT_APP_ENDED when the app ends. */
+static PyObject *
+nocturne__inherited_handle(PyObject *module, PyObject *arg)
+{
+    long long idx = PyLong_AsLongLong(arg);
+    if (idx == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (idx < 0) {
+        return raise_result(-N_ERR_NO_HANDLE, NULL);
+    }
+    n_handle h = _Py_nocturne_inherited_handle((uint64_t)idx);
+    if (h <= 0) {
+        return raise_result(-N_ERR_NO_HANDLE, NULL);
+    }
+    return PyLong_FromLongLong(h);
+}
+
+static uint64_t
+self_pid(void)
+{
+    static uint64_t cached = 0;
+    if (cached == 0) {
+        const struct n_startup_frame *sf = n_process_startup();
+        if (sf != NULL && sf->process > 0) {
+            cached = query_process_number(sf->process);
+        }
+    }
+    return cached;
+}
+
 static PyObject *
 nocturne__app_open(PyObject *module, PyObject *arg)
 {
@@ -2012,27 +2343,27 @@ nocturne__app_open(PyObject *module, PyObject *arg)
     if (id == -1 && PyErr_Occurred()) {
         return NULL;
     }
-    n_app app;
-    n_result r = n_app_open((uint64_t)id, &app);
-    return r < 0 ? raise_result(r, NULL) : PyLong_FromLong(app.handle);
+    const struct n_startup_frame *sf = n_process_startup();
+    if (sf != NULL && sf->process > 0 && (uint64_t)id == self_pid()) {
+        n_handle dup = 0;
+        n_result r = n_handle_duplicate(sf->process, N_ACCESS_QUERY | N_ACCESS_WATCH | N_ACCESS_TRANSFER, &dup);
+        return r < 0 ? raise_result(r, NULL) : PyLong_FromLongLong(dup);
+    }
+    return raise_result(-N_ERR_NOT_FOUND, NULL);
 }
 
-/* _fd_adopt(handle, readable, writable): a descriptor for a handle this app
-   holds (a channel's end, a TCP connection, a document), which closes the
-   handle when its last descriptor closes. */
 static PyObject *
 nocturne__fd_adopt(PyObject *module, PyObject *args)
 {
-    int h, readable, writable;
-    if (!PyArg_ParseTuple(args, "ipp:_fd_adopt", &h, &readable, &writable)) {
+    long long h;
+    int readable, writable;
+    if (!PyArg_ParseTuple(args, "Lpp:_fd_adopt", &h, &readable, &writable)) {
         return NULL;
     }
-    int fd = _Py_fd_adopt(h, readable, writable);
+    int fd = _Py_fd_adopt((n_handle)h, readable, writable);
     return fd < 0 ? PyErr_SetFromErrno(PyExc_OSError) : PyLong_FromLong(fd);
 }
 
-/* _fd_handle(fd): the handle a descriptor speaks for; it stays the
-   descriptor's. */
 static PyObject *
 nocturne__fd_handle(PyObject *module, PyObject *arg)
 {
@@ -2040,13 +2371,10 @@ nocturne__fd_handle(PyObject *module, PyObject *arg)
     if (fd_argument(arg, &fd) < 0) {
         return NULL;
     }
-    int32_t h = _Py_fd_handle(fd);
-    return h < 0 ? PyErr_SetFromErrno(PyExc_OSError) : PyLong_FromLong(h);
+    n_handle h = _Py_fd_handle(fd);
+    return h <= 0 ? PyErr_SetFromErrno(PyExc_OSError) : PyLong_FromLongLong(h);
 }
 
-/* _find_program(name): the complete path of the program a shell runs for
-   name (a bare name is looked for in the system's and the apps' folders), or
-   None. */
 static PyObject *
 nocturne__find_program(PyObject *module, PyObject *arg)
 {
@@ -2057,17 +2385,14 @@ nocturne__find_program(PyObject *module, PyObject *arg)
     char path[_PY_PATH_MAX];
     n_result found;
     Py_BEGIN_ALLOW_THREADS
-    found = n_find_program(name.narrow, strlen(name.narrow), path, sizeof path);
+    found = _Py_nocturne_find_program(name.narrow, path);
     Py_END_ALLOW_THREADS
-    bool fits = found >= 0 && (size_t)found <= sizeof path;
+    bool fits = found >= 0 && (size_t)found < sizeof path;
     PyObject *result = fits ? path_name(&name, path, (size_t)found) : Py_NewRef(Py_None);
     path_clear(&name);
     return result;
 }
 
-/* system(command): runs command with the shell (sh -c), which reads and
-   writes this app's standard handles, and returns its result. Ctrl+C stops
-   it and what it launched, then raises KeyboardInterrupt. */
 static PyObject *
 nocturne_system(PyObject *module, PyObject *args, PyObject *kwargs)
 {
@@ -2083,14 +2408,13 @@ nocturne_system(PyObject *module, PyObject *args, PyObject *kwargs)
     if (PySys_Audit("os.system", "(O)", command) < 0) {
         goto done;
     }
-    n_result found = n_find_program("sh", 2, sh, sizeof sh - 1);
-    if (found < 0 || (size_t)found > sizeof sh - 1) {
+    n_result found = _Py_nocturne_find_program("sh", sh);
+    if (found < 0) {
         errno = ENOENT;
         PyErr_SetFromErrnoWithFilename(PyExc_OSError, "sh");
         goto done;
     }
-    sh[found] = '\0';
-    if (folder_text(n_folder, folder) < 0) {
+    if (_Py_nocturne_getcwd(folder) < 0) {
         PyErr_SetFromErrno(PyExc_OSError);
         goto done;
     }
@@ -2104,21 +2428,23 @@ nocturne_system(PyObject *module, PyObject *args, PyObject *kwargs)
     }
     const char *argv[] = {"sh", "-c", PyBytes_AS_STRING(command), NULL};
     const int standard[3] = {0, 1, 2};
-    struct n_app_end end = {.bytes = sizeof end, .kind = N_APP_END_KIND_EXITED};
+    struct n_process_end end;
+    memset(&end, 0, sizeof end);
     n_result error = 0;
     enum wait_outcome outcome = WAIT_FAILED;
     Py_BEGIN_ALLOW_THREADS
-    n_result app = launch_app(sh, argv, 3, envp, envc, standard, folder, NULL, 0);
-    if (app < 0) {
-        error = app;
+    n_handle proc = 0;
+    n_result lr = launch_app(sh, argv, 3, envp, envc, standard, folder, NULL, 0, &proc);
+    if (lr < 0) {
+        error = lr;
     }
     else {
-        outcome = wait_app((int32_t)app, N_CLOCK_NEVER, &end, &error);
+        outcome = wait_app(proc, N_CLOCK_NEVER, &end, &error);
         if (outcome == WAIT_INTERRUPTED) {
-            n_app_stop((n_app){(int32_t)app}, N_APP_STOP_OPTIONS_TREE);
-            n_app_result((n_app){(int32_t)app}, N_CLOCK_NEVER, &end);
+            (void)n_handle_call(proc, N_PROCESS_TERMINATE, NULL, 0);
+            (void)wait_app(proc, n_clock_after(5 * N_NS_PER_S), &end, &error);
         }
-        n_handle_close((n_handle){(int32_t)app});
+        n_handle_close(proc);
     }
     Py_END_ALLOW_THREADS
     switch (outcome) {
@@ -2146,71 +2472,40 @@ done:
 static PyObject *
 nocturne_getpid(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
-    return PyLong_FromLongLong(n_app_self());
+    return PyLong_FromUnsignedLongLong(self_pid());
 }
 
 static PyObject *
 nocturne_getppid(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
-    uint64_t parent;
-    n_result r = n_app_parent(&parent);
-    return r < 0 ? raise_result(r, NULL) : PyLong_FromUnsignedLongLong(parent);
+    return PyLong_FromLong(0);
 }
 
-/* The name of the user this app runs for. */
 static PyObject *
 nocturne_getlogin(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
-    struct n_identity self;
-    n_result r = n_identity_self(&self);
-    if (r < 0) {
-        return raise_result(r, NULL);
-    }
-    /* 数を聞いてから読む。その間に増えれば読み直す */
-    struct n_account *accounts = NULL;
+    struct n_account *acc = NULL;
+    n_result r;
     Py_BEGIN_ALLOW_THREADS
-    r = n_accounts_list(NULL, 0);
-    while (r >= 0) {
-        size_t capacity = (size_t)r + 1;
-        accounts = PyMem_RawCalloc(capacity, sizeof *accounts);
-        if (accounts == NULL) {
-            r = -N_ERR_NO_MEMORY;
-            break;
-        }
-        r = n_accounts_list(accounts, capacity);
-        if (r >= 0 && (size_t)r <= capacity) {
-            break;
-        }
-        PyMem_RawFree(accounts);
-        accounts = NULL;
-    }
+    r = n_accounts_query(0, N_TEXT(N_ACCOUNTS_QUERY_SELF), sizeof *acc, &acc);
     Py_END_ALLOW_THREADS
-    if (r < 0) {
-        return raise_result(r, NULL);
+    if (r <= 0 || acc == NULL) {
+        n_free(acc);
+        return raise_result(r < 0 ? r : -N_ERR_NOT_FOUND, NULL);
     }
-    PyObject *name = NULL;
-    for (n_result i = 0; i < r && name == NULL; i++) {
-        if (accounts[i].user == self.user) {
-            name = PyUnicode_DecodeFSDefault(accounts[i].name);
-            if (name == NULL) {
-                break;
-            }
-        }
-    }
-    PyMem_RawFree(accounts);
-    if (name == NULL && !PyErr_Occurred()) {
-        raise_result(-N_ERR_NOT_FOUND, NULL);
-    }
+    PyObject *name = PyUnicode_DecodeFSDefaultAndSize((const char *)acc[0].name.utf8_ptr,
+                                                      (Py_ssize_t)acc[0].name.byte_len);
+    n_free(acc);
     return name;
 }
 
-/* The folders of the user this app runs for. */
 static PyObject *
 nocturne__user_folder(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
     char folder[_PY_PATH_MAX];
-    if (folder_text(n_user_folder, folder) < 0) {
-        return PyErr_SetFromErrno(PyExc_OSError);
+    n_result r = _Py_nocturne_user_folder(folder);
+    if (r < 0) {
+        return raise_result(r, NULL);
     }
     return PyUnicode_DecodeFSDefault(folder);
 }
@@ -2219,8 +2514,9 @@ static PyObject *
 nocturne__temp_folder(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
     char folder[_PY_PATH_MAX];
-    if (folder_text(n_temp_folder, folder) < 0) {
-        return PyErr_SetFromErrno(PyExc_OSError);
+    n_result r = _Py_nocturne_temp_folder(folder);
+    if (r < 0) {
+        return raise_result(r, NULL);
     }
     return PyUnicode_DecodeFSDefault(folder);
 }
@@ -2228,11 +2524,21 @@ nocturne__temp_folder(PyObject *module, PyObject *Py_UNUSED(ignored))
 static PyObject *
 nocturne_cpu_count(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
-    struct n_processors info = {.bytes = sizeof info};
-    if (n_cpu_info(&info) < 0 || info.scheduler == 0) {
+    struct n_frame *f = NULL;
+    n_handle job = _Py_nocturne_job();
+    if (job <= 0 || cmd_handle_query(job, N_TEXT(N_JOB_QUERY_CPUS), sizeof(struct n_job_cpus), &f) < 0) {
         Py_RETURN_NONE;
     }
-    return PyLong_FromUnsignedLong(info.scheduler);
+    uint64_t cpus = 0;
+    if (n_frame_is(f, N_JOB_CPUS_SCHEMA)) {
+        const struct n_job_cpus *c = n_frame_payload(f);
+        cpus = c->usable ? c->usable : c->online;
+    }
+    n_free(f);
+    if (cpus == 0) {
+        Py_RETURN_NONE;
+    }
+    return PyLong_FromUnsignedLongLong(cpus);
 }
 
 static PyObject *
@@ -2277,91 +2583,67 @@ nocturne__exit(PyObject *module, PyObject *args, PyObject *kwargs)
     _Exit(status);
 }
 
-/* ---- the module ---- */
+/* ---- モジュール定義 ---- */
 
 #define KEYWORDS(f) _PyCFunction_CAST(f), METH_VARARGS | METH_KEYWORDS
 
 static PyMethodDef nocturne_methods[] = {
-    {"fspath", nocturne_fspath, METH_O, "fspath(path)\n--\n\n"
-                                        "Return the str or bytes representation of a path-like object."},
-    {"stat", KEYWORDS(nocturne_stat), "stat(path, *, dir_fd=None, follow_symlinks=True)\n--\n\n"
-                                      "Perform a stat system call on the given path or descriptor."},
-    {"lstat", KEYWORDS(nocturne_lstat), "lstat(path, *, dir_fd=None)\n--\n\nThe same as stat: Nocturne has no links."},
-    {"fstat", nocturne_fstat, METH_O, "fstat(fd, /)\n--\n\nPerform a stat system call on the given descriptor."},
-    {"listdir", KEYWORDS(nocturne_listdir), "listdir(path=None)\n--\n\nReturn a list of the names in the folder."},
-    {"scandir", KEYWORDS(nocturne_scandir), "scandir(path=None)\n--\n\n"
-                                            "Return an iterator of DirEntry objects for the folder."},
-    {"mkdir", KEYWORDS(nocturne_mkdir), "mkdir(path, mode=0o777, *, dir_fd=None)\n--\n\nCreate a folder."},
-    {"rmdir", KEYWORDS(nocturne_rmdir), "rmdir(path, *, dir_fd=None)\n--\n\nRemove an empty folder."},
-    {"remove", KEYWORDS(nocturne_remove), "remove(path, *, dir_fd=None)\n--\n\nRemove a document."},
-    {"unlink", KEYWORDS(nocturne_unlink), "unlink(path, *, dir_fd=None)\n--\n\nRemove a document."},
-    {"rename", KEYWORDS(nocturne_rename), "rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None)\n--\n\n"
-                                          "Rename an entry. An entry named dst is never replaced."},
-    {"replace", KEYWORDS(nocturne_replace), "replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None)\n--\n\n"
-                                            "Rename an entry; a document src takes the place of a document dst."},
+    {"fspath", nocturne_fspath, METH_O, "fspath(path)\n--\n\nReturn the str or bytes representation of a path-like object."},
+    {"stat", KEYWORDS(nocturne_stat), "stat(path, *, dir_fd=None, follow_symlinks=True)\n--\n\nPerform stat on path or fd."},
+    {"lstat", KEYWORDS(nocturne_lstat), "lstat(path, *, dir_fd=None)\n--\n\nSame as stat."},
+    {"fstat", nocturne_fstat, METH_O, "fstat(fd, /)\n--\n\nPerform stat on fd."},
+    {"listdir", KEYWORDS(nocturne_listdir), "listdir(path=None)\n--\n\nReturn a list of the names in the node."},
+    {"scandir", KEYWORDS(nocturne_scandir), "scandir(path=None)\n--\n\nReturn an iterator of DirEntry objects."},
+    {"mkdir", KEYWORDS(nocturne_mkdir), "mkdir(path, mode=0o777, *, dir_fd=None)\n--\n\nCreate a node."},
+    {"rmdir", KEYWORDS(nocturne_rmdir), "rmdir(path, *, dir_fd=None)\n--\n\nRemove an empty node."},
+    {"remove", KEYWORDS(nocturne_remove), "remove(path, *, dir_fd=None)\n--\n\nRemove a file."},
+    {"unlink", KEYWORDS(nocturne_unlink), "unlink(path, *, dir_fd=None)\n--\n\nRemove a file."},
+    {"rename", KEYWORDS(nocturne_rename), "rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None)\n--\n\nRename an entry."},
+    {"replace", KEYWORDS(nocturne_replace), "replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None)\n--\n\nReplace an entry."},
     {"getcwd", nocturne_getcwd, METH_NOARGS, "getcwd()\n--\n\nReturn the current folder."},
     {"getcwdb", nocturne_getcwdb, METH_NOARGS, "getcwdb()\n--\n\nReturn the current folder as bytes."},
     {"chdir", KEYWORDS(nocturne_chdir), "chdir(path)\n--\n\nChange the current folder."},
-    {"access", KEYWORDS(nocturne_access),
-     "access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True)\n--\n\n"
-     "Return whether the entry is there. Nocturne decides who may read or write a document when it is opened."},
-    {"utime", KEYWORDS(nocturne_utime), "utime(path, times=None, *, ns=<unrepresentable>, dir_fd=None, "
-                                        "follow_symlinks=True)\n--\n\n"
-                                        "Set the modified time of an entry (C: keeps no other)."},
-    {"truncate", KEYWORDS(nocturne_truncate), "truncate(path, length)\n--\n\nTruncate a document to length bytes."},
-    {"open", KEYWORDS(nocturne_open), "open(path, flags, mode=0o777, *, dir_fd=None)\n--\n\n"
-                                      "Open a document and return a descriptor."},
+    {"access", KEYWORDS(nocturne_access), "access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True)\n--\n\nCheck entry existence."},
+    {"utime", KEYWORDS(nocturne_utime), "utime(path, times=None, *, ns=<unrepresentable>, dir_fd=None, follow_symlinks=True)\n--\n\nSet modified time."},
+    {"truncate", KEYWORDS(nocturne_truncate), "truncate(path, length)\n--\n\nTruncate a file."},
+    {"open", KEYWORDS(nocturne_open), "open(path, flags, mode=0o777, *, dir_fd=None)\n--\n\nOpen a file descriptor."},
     {"close", KEYWORDS(nocturne_close), "close(fd)\n--\n\nClose a descriptor."},
-    {"closerange", nocturne_closerange, METH_VARARGS, "closerange(fd_low, fd_high, /)\n--\n\n"
-                                                      "Close the descriptors from fd_low to fd_high, not included."},
-    {"read", nocturne_read, METH_VARARGS, "read(fd, length, /)\n--\n\nRead at most length bytes from a descriptor."},
-    {"readinto", nocturne_readinto, METH_VARARGS, "readinto(fd, buffer, /)\n--\n\nRead into a buffer object."},
-    {"write", nocturne_write, METH_VARARGS, "write(fd, data, /)\n--\n\nWrite bytes to a descriptor."},
-    {"lseek", nocturne_lseek, METH_VARARGS, "lseek(fd, position, whence, /)\n--\n\n"
-                                            "Set the position of a descriptor of a document."},
-    {"ftruncate", nocturne_ftruncate, METH_VARARGS, "ftruncate(fd, length, /)\n--\n\n"
-                                                    "Truncate the document of a descriptor."},
-    {"fsync", nocturne_fsync, METH_O, "fsync(fd)\n--\n\nSave a descriptor's document to the medium."},
-    {"isatty", nocturne_isatty, METH_O, "isatty(fd, /)\n--\n\nReturn True if the descriptor reaches a terminal."},
-    {"dup", nocturne_dup, METH_O, "dup(fd, /)\n--\n\nReturn a second descriptor for the same open file."},
-    {"dup2", KEYWORDS(nocturne_dup2), "dup2(fd, fd2, inheritable=True)\n--\n\n"
-                                      "Make fd2 name the open file of fd."},
-    {"pipe", nocturne_pipe, METH_NOARGS, "pipe()\n--\n\n"
-                                         "Return the descriptors of a new channel's ends: (read, write)."},
-    {"get_blocking", nocturne_get_blocking, METH_O, "get_blocking(fd, /)\n--\n\n"
-                                                    "Get the blocking mode of the descriptor."},
-    {"set_blocking", nocturne_set_blocking, METH_VARARGS, "set_blocking(fd, blocking, /)\n--\n\n"
-                                                          "Set the blocking mode of the descriptor."},
-    {"device_encoding", KEYWORDS(nocturne_device_encoding), "device_encoding(fd)\n--\n\n"
-                                                            "Return 'utf-8' for a terminal, None otherwise."},
-    {"get_terminal_size", nocturne_get_terminal_size, METH_VARARGS,
-     "get_terminal_size(fd=<unrepresentable>, /)\n--\n\nReturn the size of the terminal the descriptor reaches."},
-    {"putenv", nocturne_putenv, METH_VARARGS, "putenv(name, value, /)\n--\n\nChange or add an environment variable."},
-    {"unsetenv", nocturne_unsetenv, METH_O, "unsetenv(name, /)\n--\n\nDelete an environment variable."},
-    {"system", KEYWORDS(nocturne_system), "system(command)\n--\n\nRun the command in the shell and return the shell's returncode."},
-    {"getpid", nocturne_getpid, METH_NOARGS, "getpid()\n--\n\nReturn this app's identifier."},
-    {"getppid", nocturne_getppid, METH_NOARGS, "getppid()\n--\n\nReturn the identifier of the app that launched this one."},
-    {"getlogin", nocturne_getlogin, METH_NOARGS, "getlogin()\n--\n\nReturn the name of the user this app runs for."},
-    {"cpu_count", nocturne_cpu_count, METH_NOARGS, "cpu_count()\n--\n\nReturn the number of running CPUs."},
-    {"urandom", nocturne_urandom, METH_O, "urandom(size, /)\n--\n\nReturn bytes from the system's entropy."},
-    {"strerror", nocturne_strerror, METH_O, "strerror(code, /)\n--\n\nTranslate an error code to a message string."},
-    {"_exit", KEYWORDS(nocturne__exit), "_exit(status)\n--\n\nEnd the app at once with the status."},
-    {"_launch", nocturne__launch, METH_VARARGS,
-     "_launch(program, arguments, environment, standard, folder, handles=(), /)\n--\n\n"
-     "Launch an app and return its handle and identifier (Lib/subprocess.py)."},
-    {"_wait", nocturne__wait, METH_VARARGS, "_wait(app, timeout=None, /)\n--\n\n"
-                                            "Wait for an app's end: how it ended (app_end), or None after timeout seconds."},
-    {"_stop", nocturne__stop, METH_O, "_stop(app, /)\n--\n\nStop an app and every app it launched."},
-    {"_handle_close", nocturne__handle_close, METH_O, "_handle_close(handle, /)\n--\n\nClose a handle."},
-    {"_app_open", nocturne__app_open, METH_O,
-     "_app_open(id, /)\n--\n\nA handle of the running app of identifier id."},
-    {"_fd_adopt", nocturne__fd_adopt, METH_VARARGS,
-     "_fd_adopt(handle, readable, writable, /)\n--\n\nA descriptor that owns a handle this app holds."},
-    {"_fd_handle", nocturne__fd_handle, METH_O, "_fd_handle(fd, /)\n--\n\nThe handle a descriptor speaks for."},
-    {"_find_program", nocturne__find_program, METH_O,
-     "_find_program(name, /)\n--\n\nReturn the path of the program a shell runs for name, or None."},
-    {"_user_folder", nocturne__user_folder, METH_NOARGS, "_user_folder()\n--\n\nReturn the user's folder."},
-    {"_temp_folder", nocturne__temp_folder, METH_NOARGS, "_temp_folder()\n--\n\nReturn the user's temporary folder."},
+    {"closerange", nocturne_closerange, METH_VARARGS, "closerange(fd_low, fd_high, /)\n--\n\nClose descriptors in [fd_low, fd_high)."},
+    {"read", nocturne_read, METH_VARARGS, "read(fd, length, /)\n--\n\nRead from a descriptor."},
+    {"readinto", nocturne_readinto, METH_VARARGS, "readinto(fd, buffer, /)\n--\n\nRead into a buffer."},
+    {"write", nocturne_write, METH_VARARGS, "write(fd, data, /)\n--\n\nWrite to a descriptor."},
+    {"lseek", nocturne_lseek, METH_VARARGS, "lseek(fd, position, whence, /)\n--\n\nSeek a file descriptor."},
+    {"ftruncate", nocturne_ftruncate, METH_VARARGS, "ftruncate(fd, length, /)\n--\n\nTruncate an open file."},
+    {"fsync", nocturne_fsync, METH_O, "fsync(fd)\n--\n\nCommit a file to storage."},
+    {"isatty", nocturne_isatty, METH_O, "isatty(fd, /)\n--\n\nReturn True if interactive."},
+    {"dup", nocturne_dup, METH_O, "dup(fd, /)\n--\n\nDuplicate a descriptor."},
+    {"dup2", KEYWORDS(nocturne_dup2), "dup2(fd, fd2, inheritable=True)\n--\n\nDuplicate fd to fd2."},
+    {"pipe", nocturne_pipe, METH_NOARGS, "pipe()\n--\n\nReturn descriptors of a new channel pair."},
+    {"get_blocking", nocturne_get_blocking, METH_O, "get_blocking(fd, /)\n--\n\nGet blocking mode."},
+    {"set_blocking", nocturne_set_blocking, METH_VARARGS, "set_blocking(fd, blocking, /)\n--\n\nSet blocking mode."},
+    {"device_encoding", KEYWORDS(nocturne_device_encoding), "device_encoding(fd)\n--\n\nReturn encoding for interactive fd."},
+    {"get_terminal_size", nocturne_get_terminal_size, METH_VARARGS, "get_terminal_size(fd=<unrepresentable>, /)\n--\n\nReturn terminal size."},
+    {"putenv", nocturne_putenv, METH_VARARGS, "putenv(name, value, /)\n--\n\nSet environment variable."},
+    {"unsetenv", nocturne_unsetenv, METH_O, "unsetenv(name, /)\n--\n\nUnset environment variable."},
+    {"system", KEYWORDS(nocturne_system), "system(command)\n--\n\nRun command with sh -c."},
+    {"getpid", nocturne_getpid, METH_NOARGS, "getpid()\n--\n\nReturn this process number."},
+    {"getppid", nocturne_getppid, METH_NOARGS, "getppid()\n--\n\nReturn 0."},
+    {"getlogin", nocturne_getlogin, METH_NOARGS, "getlogin()\n--\n\nReturn current user name."},
+    {"cpu_count", nocturne_cpu_count, METH_NOARGS, "cpu_count()\n--\n\nReturn usable CPU count."},
+    {"urandom", nocturne_urandom, METH_O, "urandom(size, /)\n--\n\nReturn random bytes."},
+    {"strerror", nocturne_strerror, METH_O, "strerror(code, /)\n--\n\nTranslate error code to string."},
+    {"_exit", KEYWORDS(nocturne__exit), "_exit(status)\n--\n\nExit immediately."},
+    {"_launch", nocturne__launch, METH_VARARGS, "_launch(program, arguments, environment, standard, folder, handles=(), /)\n--\n\nLaunch process."},
+    {"_wait", nocturne__wait, METH_VARARGS, "_wait(proc, timeout=None, /)\n--\n\nWait for process end."},
+    {"_stop", nocturne__stop, METH_O, "_stop(proc, /)\n--\n\nTerminate process."},
+    {"_handle_close", nocturne__handle_close, METH_O, "_handle_close(handle, /)\n--\n\nClose handle."},
+    {"_inherited_handle", nocturne__inherited_handle, METH_O, "_inherited_handle(index, /)\n--\n\nTake inherited handle from startup frame."},
+    {"_app_open", nocturne__app_open, METH_O, "_app_open(id, /)\n--\n\nDuplicate process handle for self."},
+    {"_fd_adopt", nocturne__fd_adopt, METH_VARARGS, "_fd_adopt(handle, readable, writable, /)\n--\n\nAdopt handle as descriptor."},
+    {"_fd_handle", nocturne__fd_handle, METH_O, "_fd_handle(fd, /)\n--\n\nGet handle of descriptor."},
+    {"_find_program", nocturne__find_program, METH_O, "_find_program(name, /)\n--\n\nFind program path."},
+    {"_user_folder", nocturne__user_folder, METH_NOARGS, "_user_folder()\n--\n\nReturn user folder."},
+    {"_temp_folder", nocturne__temp_folder, METH_NOARGS, "_temp_folder()\n--\n\nReturn temporary folder."},
     {NULL, NULL}
 };
 
@@ -2401,14 +2683,28 @@ nocturne_exec(PyObject *module)
         || add_int(module, "X_OK", X_OK) < 0) {
         return -1;
     }
-    if (PyModule_AddObjectRef(module, "error", PyExc_OSError) < 0) {
+    PyObject *env = environ_dict();
+    if (env == NULL || PyModule_Add(module, "environ", env) < 0) {
         return -1;
     }
-    if (PyModule_Add(module, "environ", environ_dict()) < 0) {
+    static const char *const have_functions[] = {
+        "HAVE_FSTAT",
+        "HAVE_FTRUNCATE",
+        "HAVE_TRUNCATE",
+    };
+    PyObject *have = PyList_New((Py_ssize_t)Py_ARRAY_LENGTH(have_functions));
+    if (have == NULL) {
         return -1;
     }
-    /* Lib/os.py's supports_fd: truncate takes a descriptor too. */
-    if (PyModule_Add(module, "_have_functions", Py_BuildValue("[s]", "HAVE_FTRUNCATE")) < 0) {
+    for (size_t i = 0; i < Py_ARRAY_LENGTH(have_functions); i++) {
+        PyObject *s = PyUnicode_FromString(have_functions[i]);
+        if (s == NULL) {
+            Py_DECREF(have);
+            return -1;
+        }
+        PyList_SET_ITEM(have, (Py_ssize_t)i, s);
+    }
+    if (PyModule_Add(module, "_have_functions", have) < 0) {
         return -1;
     }
     return 0;
@@ -2441,7 +2737,7 @@ nocturne_clear(PyObject *module)
 static void
 nocturne_free(void *module)
 {
-    nocturne_clear((PyObject *)module);
+    (void)nocturne_clear((PyObject *)module);
 }
 
 static PyModuleDef_Slot nocturne_slots[] = {
@@ -2454,7 +2750,7 @@ static PyModuleDef_Slot nocturne_slots[] = {
 static struct PyModuleDef nocturnemodule = {
     PyModuleDef_HEAD_INIT,
     .m_name = "_nocturne",
-    .m_doc = "What Lib/os.py takes from Nocturne: C:, descriptors, apps and the environment.",
+    .m_doc = "Nocturne native OS interface for Python.",
     .m_size = sizeof(nocturne_state),
     .m_methods = nocturne_methods,
     .m_slots = nocturne_slots,

@@ -1,29 +1,59 @@
-/* select：Nocturne の上の Python の select のモジュール（ports/cpython/README.md）。
-
-   select.select は、渡された記述子（Nocturne/descriptors.h）のハンドルを系のイベントキューの一つで待つ：記述子は、
-   そのハンドルが N_EVENT_RECEIVABLE か N_EVENT_CLOSED を知らせるか、受けたバイトが読まれるのを待っていれば読めて、
-   ハンドルが N_EVENT_SENDABLE か N_EVENT_CLOSED を知らせれば書ける。文書の記述子はいつも両方で、一度もつながらなかった
-   socket はすぐ答える。例外の状態は無い：系は急ぎのデータを持たない。
-
-   キューは状態で知らせる（nocturne.core の events）ので、一度の待ちが用意のできたハンドルを全部知らせる。主のスレッド
-   では Ctrl+C が待ちを終え、Python が SIGINT の handler を走らせ、handler が例外を起こさなければ同じ締め切りまで待ち
-   続ける（PEP 475）。モジュールは select だけを持つ：selectors は SelectSelector を選ぶ。 */
+/* select：Nocturne の上の Python の select モジュール。
+   completion_queue（N_TYPE_COMPLETION_QUEUE）+ n_handle_watch（エッジ通知）+
+   watch 直後の非ブロッキング現在状態確認で、取りこぼし無く複数記述子を待機する。 */
 #include "Python.h"
 #include "pycore_signal.h"        // _PyOS_NocturneWaitEvents()
 #include "pycore_time.h"          // _PyTime_FromSecondsObject()
 #include "descriptors.h"
 
 #include <errno.h>
+#include <nocturne/net.h>
 #include <stdbool.h>
 #include <stdlib.h>
 
 struct entry {
     PyObject *object;             /* 呼び手の並びから借りる */
-    int ready;                    /* N_EVENT_* */
-    int32_t handle;               /* -1 は待つものが無い */
+    int ready;                    /* _PY_POLL_* */
+    int kind;                     /* _PY_FD_* */
+    n_handle handle;              /* 0 は待つものが無い */
 };
 
-/* 呼び手の並びが名指すもの：0 か、例外つきの -1。 */
+static uint64_t
+poll_to_events(int kind, int poll_mask)
+{
+    uint64_t ev = 0;
+    if (poll_mask & _PY_POLL_CLOSED) {
+        ev |= N_EVENT_CLOSED;
+    }
+    if (kind == _PY_FD_CHANNEL) {
+        if (poll_mask & _PY_POLL_READ) ev |= N_CHANNEL_RECEIVABLE;
+        if (poll_mask & _PY_POLL_WRITE) ev |= N_CHANNEL_SENDABLE;
+    }
+    else if (kind == _PY_FD_TCP || kind == _PY_FD_UDP) {
+        if (poll_mask & _PY_POLL_READ) ev |= N_SOCKET_RECEIVABLE;
+        if (poll_mask & _PY_POLL_WRITE) ev |= N_SOCKET_SENDABLE;
+    }
+    return ev;
+}
+
+static int
+events_to_poll(int kind, uint64_t ev)
+{
+    int p = 0;
+    if (ev & N_EVENT_CLOSED) {
+        p |= _PY_POLL_CLOSED | _PY_POLL_READ | _PY_POLL_WRITE;
+    }
+    if (kind == _PY_FD_CHANNEL) {
+        if (ev & N_CHANNEL_RECEIVABLE) p |= _PY_POLL_READ;
+        if (ev & N_CHANNEL_SENDABLE) p |= _PY_POLL_WRITE;
+    }
+    else if (kind == _PY_FD_TCP || kind == _PY_FD_UDP) {
+        if (ev & N_SOCKET_RECEIVABLE) p |= _PY_POLL_READ;
+        if (ev & N_SOCKET_SENDABLE) p |= _PY_POLL_WRITE;
+    }
+    return p;
+}
+
 static int
 read_entries(PyObject *sequence, struct entry **out, Py_ssize_t *count, PyObject **fast)
 {
@@ -44,14 +74,15 @@ read_entries(PyObject *sequence, struct entry **out, Py_ssize_t *count, PyObject
             PyMem_Free(entries);
             return -1;
         }
-        int32_t handle;
-        int ready = _Py_fd_poll(fd, &handle);
+        n_handle handle = 0;
+        int kind = 0;
+        int ready = _Py_fd_poll(fd, &handle, &kind);
         if (ready < 0) {
             PyMem_Free(entries);
             PyErr_SetFromErrno(PyExc_OSError);
             return -1;
         }
-        entries[i] = (struct entry){.object = object, .ready = ready, .handle = handle};
+        entries[i] = (struct entry){.object = object, .ready = ready, .kind = kind, .handle = handle};
     }
     *out = entries;
     *count = n;
@@ -59,37 +90,37 @@ read_entries(PyObject *sequence, struct entry **out, Py_ssize_t *count, PyObject
 }
 
 struct watched {
-    int32_t handle;
-    uint32_t interest;
-    uint32_t events;              /* 待ちが知らせたもの */
+    n_handle handle;
+    int kind;
+    int poll_interest;
+    int ready;
 };
 
 static int
 by_handle(const void *a, const void *b)
 {
-    int32_t x = ((const struct watched *)a)->handle, y = ((const struct watched *)b)->handle;
+    n_handle x = ((const struct watched *)a)->handle, y = ((const struct watched *)b)->handle;
     return x < y ? -1 : x > y;
 }
 
 static struct watched *
-find_watched(struct watched *list, Py_ssize_t count, int32_t handle)
+find_watched(struct watched *list, Py_ssize_t count, n_handle handle)
 {
     struct watched key = {.handle = handle};
     return bsearch(&key, list, (size_t)count, sizeof *list, by_handle);
 }
 
-/* entries のうち mask の用意ができたものを、新しいリストで返す。 */
 static PyObject *
 ready_list(const struct entry *entries, Py_ssize_t count, struct watched *list,
-           Py_ssize_t watched, uint32_t mask)
+           Py_ssize_t watched, int mask)
 {
     PyObject *result = PyList_New(0);
     for (Py_ssize_t i = 0; result != NULL && i < count; i++) {
-        uint32_t ready = (uint32_t)entries[i].ready;
-        if (entries[i].handle >= 0) {
+        int ready = entries[i].ready;
+        if (entries[i].handle > 0) {
             struct watched *w = find_watched(list, watched, entries[i].handle);
             if (w != NULL) {
-                ready |= w->events;
+                ready |= w->ready;
             }
         }
         if ((ready & mask) && PyList_Append(result, entries[i].object) < 0) {
@@ -127,16 +158,15 @@ select_select(PyObject *module, PyObject *args)
     struct entry *r = NULL, *w = NULL, *x = NULL;
     Py_ssize_t nr = 0, nw = 0, nx = 0;
     struct watched *list = NULL;
-    struct n_notification *events = NULL;
-    n_events queue = {-1};
+    struct n_completion *events = NULL;
+    n_handle cq = 0;
     if (read_entries(rlist, &r, &nr, &rfast) < 0 || read_entries(wlist, &w, &nw, &wfast) < 0 ||
         read_entries(xlist, &x, &nx, &xfast) < 0) {
         goto done;
     }
 
-    /* ハンドルごとに一度、その記述子のどれかが待つものと一緒に */
     list = PyMem_New(struct watched, nr + nw + 1);
-    events = PyMem_New(struct n_notification, nr + nw + 1);
+    events = PyMem_New(struct n_completion, nr + nw + 2);
     if (list == NULL || events == NULL) {
         PyErr_NoMemory();
         goto done;
@@ -144,71 +174,82 @@ select_select(PyObject *module, PyObject *args)
     Py_ssize_t count = 0;
     bool ready_now = false;
     for (Py_ssize_t i = 0; i < nr; i++) {
-        ready_now |= (r[i].ready & (N_EVENT_RECEIVABLE | N_EVENT_CLOSED)) != 0;
-        if (r[i].handle >= 0) {
-            list[count++] = (struct watched){.handle = r[i].handle, .interest = N_EVENT_RECEIVABLE | N_EVENT_CLOSED};
+        ready_now |= (r[i].ready & (_PY_POLL_READ | _PY_POLL_CLOSED)) != 0;
+        if (r[i].handle > 0) {
+            list[count++] = (struct watched){.handle = r[i].handle, .kind = r[i].kind,
+                                             .poll_interest = _PY_POLL_READ | _PY_POLL_CLOSED};
         }
     }
     for (Py_ssize_t i = 0; i < nw; i++) {
-        ready_now |= (w[i].ready & (N_EVENT_SENDABLE | N_EVENT_CLOSED)) != 0;
-        if (w[i].handle >= 0) {
-            list[count++] = (struct watched){.handle = w[i].handle, .interest = N_EVENT_SENDABLE | N_EVENT_CLOSED};
+        ready_now |= (w[i].ready & (_PY_POLL_WRITE | _PY_POLL_CLOSED)) != 0;
+        if (w[i].handle > 0) {
+            list[count++] = (struct watched){.handle = w[i].handle, .kind = w[i].kind,
+                                             .poll_interest = _PY_POLL_WRITE | _PY_POLL_CLOSED};
         }
     }
     qsort(list, (size_t)count, sizeof *list, by_handle);
     Py_ssize_t distinct = 0;
     for (Py_ssize_t i = 0; i < count; i++) {
         if (distinct > 0 && list[distinct - 1].handle == list[i].handle) {
-            list[distinct - 1].interest |= list[i].interest;
+            list[distinct - 1].poll_interest |= list[i].poll_interest;
         }
         else {
             list[distinct++] = list[i];
         }
     }
 
-    n_result created = n_events_create(&queue);
+    n_result created = _Py_nocturne_cq_create((uint64_t)(distinct + 4), &cq);
     if (created < 0) {
-        queue.handle = -1;
+        cq = 0;
         errno = (int)-created;
         PyErr_SetFromErrno(PyExc_OSError);
         goto done;
     }
     for (Py_ssize_t i = 0; i < distinct; i++) {
-        n_result watched = n_events_watch(queue, (n_handle){list[i].handle}, list[i].interest, (uint64_t)i);
+        uint64_t ev_mask = poll_to_events(list[i].kind, list[i].poll_interest);
+        n_result watched = n_handle_watch(list[i].handle, ev_mask, cq, (uint64_t)i);
         if (watched < 0) {
             errno = (int)-watched;
             PyErr_SetFromErrno(PyExc_OSError);
             goto done;
         }
+        /* エッジ通知取りこぼし防止：watch 直後に現在状態を非ブロッキング確認 */
+        uint64_t now = _Py_nocturne_handle_ready_now(list[i].handle, list[i].kind, ev_mask);
+        if (now != 0) {
+            list[i].ready |= events_to_poll(list[i].kind, now);
+            ready_now = true;
+        }
     }
-    /* 今用意のできたものがあれば、残りを待たない */
+
     uint64_t until = ready_now ? 0 : deadline;
-    for (;;) {
-        n_result got;
-        Py_BEGIN_ALLOW_THREADS
-        got = _PyOS_NocturneWaitEvents(queue, events, (size_t)(distinct + 1), until);
-        Py_END_ALLOW_THREADS
-        if (got == -N_ERR_CANCELLED) {
-            if (PyErr_CheckSignals() < 0) {
+    if (!ready_now) {
+        for (;;) {
+            n_result got;
+            Py_BEGIN_ALLOW_THREADS
+            got = _PyOS_NocturneWaitEvents(cq, events, (uint64_t)(distinct + 2), until);
+            Py_END_ALLOW_THREADS
+            if (got == -N_ERR_CANCELLED) {
+                if (PyErr_CheckSignals() < 0) {
+                    goto done;
+                }
+                continue;
+            }
+            if (got < 0) {
+                errno = (int)-got;
+                PyErr_SetFromErrno(PyExc_OSError);
                 goto done;
             }
-            continue;
-        }
-        if (got < 0) {
-            errno = (int)-got;
-            PyErr_SetFromErrno(PyExc_OSError);
-            goto done;
-        }
-        for (n_result i = 0; i < got; i++) {
-            if (events[i].token < (uint64_t)distinct) {
-                list[events[i].token].events |= events[i].events;
+            for (n_result i = 0; i < got; i++) {
+                if (events[i].key < (uint64_t)distinct) {
+                    list[events[i].key].ready |= events_to_poll(list[events[i].key].kind, events[i].info);
+                }
             }
+            break;
         }
-        break;
     }
-    PyObject *readable = ready_list(r, nr, list, distinct, N_EVENT_RECEIVABLE | N_EVENT_CLOSED);
+    PyObject *readable = ready_list(r, nr, list, distinct, _PY_POLL_READ | _PY_POLL_CLOSED);
     PyObject *writable = readable == NULL ? NULL
-                         : ready_list(w, nw, list, distinct, N_EVENT_SENDABLE | N_EVENT_CLOSED);
+                         : ready_list(w, nw, list, distinct, _PY_POLL_WRITE | _PY_POLL_CLOSED);
     if (writable != NULL) {
         result = Py_BuildValue("(NN[])", readable, writable);
     }
@@ -216,8 +257,8 @@ select_select(PyObject *module, PyObject *args)
         Py_XDECREF(readable);
     }
 done:
-    if (queue.handle >= 0) {
-        n_handle_close((n_handle){queue.handle});
+    if (cq > 0) {
+        n_handle_close(cq);
     }
     PyMem_Free(list);
     PyMem_Free(events);

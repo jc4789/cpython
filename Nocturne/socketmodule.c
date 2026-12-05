@@ -24,13 +24,16 @@
    Nocturne に機械の名前は無い：gethostname() は RFC 6761 が機械そのものに与える "localhost"。逆引きとサービスの表も
    無い：getnameinfo() と gethostbyaddr() は数の住所を返し（名前が要るなら失敗する）、サービスは port の数。 */
 #include "Python.h"
-#include "pycore_signal.h"        // _PyOS_NocturneWait(), _PyOS_NocturneNetCancel()
+#include "pycore_signal.h"        // _PyOS_NocturneWait(), _PyOS_NocturneWaitEvents()
 #include "pycore_time.h"          // _PyTime_FromSecondsObject()
 #include "descriptors.h"
+#include <nocturne/net.h>
 
 #include <errno.h>
 #include <stdbool.h>
 #include <string.h>
+
+#define N_NET_IP_TEXT_MAX 64
 
 /* この module の数。Python のコードはこれをそのまま返して渡す。 */
 #define AF_UNSPEC 0
@@ -120,14 +123,13 @@ typedef struct {
     bool read_shut;               /* shutdown(SHUT_RD) */
     bool only_v6;                 /* AF_INET6：IPv6 だけ（IPV6_V6ONLY） */
     int reuse_address;
-    struct n_tcp_options options; /* handle の前に置いた TCP の選び */
+    struct n_net_tcp_options options; /* handle の前に置いた TCP の選び */
     bool options_kept;
 } sock_object;
 
-/* TCP の選びの初めの値（nocturne.core の net）。keepalive の間隔と数の 0 は接続の RTO と give_up から、輪の大きさの
+/* TCP の選びの初めの値（net.NLIB）。keepalive の間隔と数の 0 は接続の RTO と give_up から、輪の大きさの
    0 はシステムが決める。 */
-static const struct n_tcp_options tcp_options_start = {
-    .bytes = sizeof(struct n_tcp_options),
+static const struct n_net_tcp_options tcp_options_start = {
     .keepalive_idle = N_TCP_KEEPALIVE_START_IDLE,
     .give_up = N_TCP_GIVE_UP_START,
 };
@@ -144,6 +146,51 @@ net_errno(n_result r)
     case -N_ERR_NOT_FOUND: return EADDRNOTAVAIL;  /* この機械の住所でない */
     default: return (int)-r;
     }
+}
+
+/* enum n_net_reason を errno に変換する。 */
+static int
+reason_errno(uint64_t reason)
+{
+    switch (reason) {
+    case N_NET_OK: return 0;
+    case N_NET_REFUSED:
+    case N_NET_NO_TRANSPORT: return ECONNREFUSED;
+    case N_NET_RESET: return ECONNRESET;
+    case N_NET_TIMED_OUT: return ETIMEDOUT;
+    case N_NET_UNREACHABLE: return EHOSTUNREACH;
+    case N_NET_ADDRESS_IN_USE: return EADDRINUSE;
+    case N_NET_PROHIBITED: return EACCES;
+    case N_NET_PARAMETER: return EINVAL;
+    case N_NET_TOO_BIG: return EMSGSIZE;
+    case N_NET_GONE: return ENETDOWN;
+    default: return EIO;
+    }
+}
+
+/* TCP の接続結果：0 は接続済み（または正常終了）、-1 は握手途中、正の値は失敗の errno。 */
+static int
+tcp_result(n_handle h)
+{
+    struct n_net_tcp_status st = {0};
+    n_result r = n_handle_call(h, N_TCP_STATUS, &st, sizeof st);
+    if (r < 0) {
+        return net_errno(r);
+    }
+    if (st.state == N_TCP_SYN_SENT || st.state == N_TCP_SYN_RECEIVED) {
+        return -1;
+    }
+    if (st.state == N_TCP_CLOSED && st.reason != N_NET_OK) {
+        return reason_errno(st.reason);
+    }
+    return 0;
+}
+
+static n_result
+net_endpoints(n_handle h, struct n_net_endpoint *local, struct n_net_endpoint *remote)
+{
+    struct n_net_endpoints req = {.local = local, .remote = remote};
+    return n_handle_call(h, N_SOCKET_ENDPOINTS, &req, sizeof req);
 }
 
 static PyObject *
@@ -186,22 +233,22 @@ set_gaierror(socket_state *state, int code)
 
 /* ---- 住所 ---- */
 
-static uint8_t
+static uint64_t
 ip_family(int family)
 {
-    return family == AF_INET6 ? N_NET_FAMILY_IPV6 : N_NET_FAMILY_IPV4;
+    return family == AF_INET6 ? N_NET_IPV6 : N_NET_IPV4;
 }
 
 static int
 address_family(const struct n_net_ip *ip)
 {
-    return ip->family == N_NET_FAMILY_IPV6 ? AF_INET6 : AF_INET;
+    return ip->family == N_NET_IPV6 ? AF_INET6 : AF_INET;
 }
 
 static struct n_net_ip
 ipv6_loopback(void)
 {
-    struct n_net_ip ip = {.family = N_NET_FAMILY_IPV6};
+    struct n_net_ip ip = {.family = N_NET_IPV6};
     ip.bytes[15] = 1;
     return ip;
 }
@@ -211,13 +258,13 @@ static bool
 is_mapped(const struct n_net_ip *ip)
 {
     static const uint8_t prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-    return ip->family == N_NET_FAMILY_IPV6 && memcmp(ip->bytes, prefix, sizeof prefix) == 0;
+    return ip->family == N_NET_IPV6 && memcmp(ip->bytes, prefix, sizeof prefix) == 0;
 }
 
 static struct n_net_ip
 mapped(const struct n_net_ip *v4)
 {
-    struct n_net_ip ip = {.family = N_NET_FAMILY_IPV6};
+    struct n_net_ip ip = {.family = N_NET_IPV6};
     ip.bytes[10] = ip.bytes[11] = 0xff;
     memcpy(ip.bytes + 12, v4->bytes, 4);
     return ip;
@@ -227,22 +274,51 @@ mapped(const struct n_net_ip *v4)
 static struct n_net_ip
 ip_v4(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
 {
-    return (struct n_net_ip){.family = N_NET_FAMILY_IPV4, .bytes = {a, b, c, d}};
+    return (struct n_net_ip){.family = N_NET_IPV4, .bytes = {a, b, c, d}};
+}
+
+static bool
+ip_is_unspecified(const struct n_net_ip *ip)
+{
+    return (n_net_ip_class(ip) & N_NET_IP_UNSPECIFIED) != 0;
+}
+
+static bool
+ip_is_loopback(const struct n_net_ip *ip)
+{
+    return (n_net_ip_class(ip) & N_NET_IP_LOOPBACK) != 0;
+}
+
+static bool
+ip_equal(const struct n_net_ip *a, const struct n_net_ip *b)
+{
+    if (a->family != b->family || a->zone != b->zone) {
+        return false;
+    }
+    if (a->family == N_NET_IPV4) {
+        return memcmp(a->bytes, b->bytes, 4) == 0;
+    }
+    if (a->family == N_NET_IPV6) {
+        return memcmp(a->bytes, b->bytes, 16) == 0;
+    }
+    return true;
 }
 
 /* NUL で終わる text が住所の文字なら *ip に読んで真。 */
 static bool
 ip_parse(const char *text, struct n_net_ip *ip)
 {
-    return n_net_ip_parse(text, strlen(text), ip) >= 0;
+    n_text t = {(const uint8_t *)text, strlen(text)};
+    return n_net_ip_parse(t, ip) >= 0;
 }
 
 /* ip の文字を text に NUL で終えて書く。 */
 static void
 ip_format(const struct n_net_ip *ip, char text[N_NET_IP_TEXT_MAX + 1])
 {
-    n_result n = n_net_ip_format(ip, text, N_NET_IP_TEXT_MAX);
-    text[n < 0 ? 0 : n > N_NET_IP_TEXT_MAX ? N_NET_IP_TEXT_MAX : n] = '\0';
+    n_result n = n_net_ip_text(ip, (uint8_t *)text, N_NET_IP_TEXT_MAX);
+    size_t len = n < 0 ? 0 : (size_t)n > N_NET_IP_TEXT_MAX ? N_NET_IP_TEXT_MAX : (size_t)n;
+    text[len] = '\0';
 }
 
 /* 住所の文字（zone は付けない）。 */
@@ -256,15 +332,15 @@ ip_text(struct n_net_ip ip)
 }
 
 /* 端を族 family の Python の住所に：AF_INET は (host, port)、AF_INET6 は (host, port, flowinfo, scope_id)。
-   AF_INET6 は IPv4 の端を IPv4-mapped の住所で、どの族でもない端（N_NET_FAMILY_ANY）を "::" で見せる。 */
+   AF_INET6 は IPv4 の端を IPv4-mapped の住所で、どの族でもない端（N_NET_ANY）を "::" で見せる。 */
 static PyObject *
 make_address(int family, const struct n_net_endpoint *e)
 {
     struct n_net_ip ip = e->ip;
-    if (ip.family == N_NET_FAMILY_ANY) {
+    if (ip.family == N_NET_ANY) {
         ip = (struct n_net_ip){.family = ip_family(family)};
     }
-    else if (family == AF_INET6 && ip.family == N_NET_FAMILY_IPV4) {
+    else if (family == AF_INET6 && ip.family == N_NET_IPV4) {
         ip = mapped(&ip);
     }
     PyObject *host = ip_text(ip);
@@ -278,68 +354,127 @@ make_address(int family, const struct n_net_endpoint *e)
 }
 
 /* 名前 name の族 family（AF_UNSPEC は両方）の住所を RFC 6724 の順で *out（PyMem_Free する）に。数か、gaierror（か
-   Python の SIGINT の処理の例外）つきの -1。網のサービスの答えを GIL を放して待ち、Ctrl+C は待ちを取り消す。 */
+   Python の SIGINT の処理の例外）つきの -1。net.NLIB の非同期名前引きを GIL を放して待ち、Ctrl+C で中断する。 */
 static Py_ssize_t
 resolve(socket_state *state, const char *name, int family, struct n_net_ip **out)
 {
-    uint32_t families = family == AF_INET ? N_DNS_FAMILY_IPV4 : family == AF_INET6 ? N_DNS_FAMILY_IPV6 : 0;
-    size_t cap = 8;
-    struct n_net_ip *list = NULL;
-    for (;;) {
-        struct n_net_ip *grown = PyMem_Realloc(list, cap * sizeof *list);
-        if (grown == NULL) {
-            PyMem_Free(list);
-            PyErr_NoMemory();
-            return -1;
-        }
-        list = grown;
-        n_handle cancel;
-        if (_PyOS_NocturneNetCancel(&cancel) < 0) {
-            if (errno != EINTR) {
-                PyErr_SetFromErrno(PyExc_OSError);
-            }
-            else if (PyErr_CheckSignals() == 0) {
-                continue;
-            }
-            PyMem_Free(list);
-            return -1;
-        }
-        struct n_dns_result result = {.bytes = sizeof result};
-        n_result r;
-        Py_BEGIN_ALLOW_THREADS
-        r = n_net_resolve(name, strlen(name), families, NULL, N_CLOCK_NEVER, &cancel, cancel.handle >= 0,
-                          list, cap, &result);
-        Py_END_ALLOW_THREADS
-        if (r > 0 && (size_t)r > cap) {
-            /* 全部が入る場所で引き直す（答えはサービスの cache にある） */
-            cap = (size_t)r;
-            continue;
-        }
-        if (r > 0) {
-            *out = list;
-            return (Py_ssize_t)r;
-        }
-        int code;
-        switch (result.status) {
-        case N_DNS_STATUS_CANCELLED:
-            if (PyErr_CheckSignals() < 0) {
-                PyMem_Free(list);
-                return -1;
-            }
-            continue;
-        case N_DNS_STATUS_OK:
-        case N_DNS_STATUS_NODATA: code = EAI_NODATA; break;
-        case N_DNS_STATUS_NXDOMAIN: code = EAI_NONAME; break;
-        case N_DNS_STATUS_SERVFAIL:
-        case N_DNS_STATUS_TIMEOUT:
-        case N_DNS_STATUS_UNREACHABLE: code = EAI_AGAIN; break;
-        case N_DNS_STATUS_RESOURCE: code = EAI_MEMORY; break;
-        default: code = EAI_FAIL; break;
-        }
-        PyMem_Free(list);
+    uint64_t families = family == AF_INET ? N_NET_LOOKUP_IPV4 : family == AF_INET6 ? N_NET_LOOKUP_IPV6 : 0;
+    n_handle cq = 0;
+    if (_Py_nocturne_cq_create(16, &cq) < 0) {
+        set_gaierror(state, EAI_MEMORY);
+        return -1;
+    }
+    struct n_net_task *task = NULL;
+    n_text name_text = {(const uint8_t *)name, strlen(name)};
+    n_result r = n_net_lookup(0, name_text, families, NULL, cq, 1, &task);
+    if (r < 0) {
+        n_handle_close(cq);
+        int code = r == -N_ERR_NO_MEMORY ? EAI_MEMORY : r == -N_ERR_TOO_LARGE ? EAI_NONAME : EAI_FAIL;
         set_gaierror(state, code);
         return -1;
     }
+
+    struct n_net_ip *list = NULL;
+    size_t count = 0, cap = 0;
+    uint64_t last_status = N_NET_LOOKUP_NODATA;
+    bool failed_mem = false;
+    bool signal_abort = false;
+
+    for (;;) {
+        struct n_net_answer *ans = NULL;
+        r = n_net_lookup_take(task, &ans);
+        if (r == 0 && ans != NULL) {
+            bool is_last = ans->last != 0;
+            if (ans->status == N_NET_LOOKUP_OK && ans->count > 0) {
+                size_t need = count + (size_t)ans->count;
+                if (need > cap) {
+                    size_t new_cap = cap ? cap * 2 : 8;
+                    while (new_cap < need) {
+                        new_cap *= 2;
+                    }
+                    struct n_net_ip *grown = PyMem_Realloc(list, new_cap * sizeof *list);
+                    if (grown == NULL) {
+                        n_free(ans);
+                        failed_mem = true;
+                        break;
+                    }
+                    list = grown;
+                    cap = new_cap;
+                }
+                for (uint64_t i = 0; i < ans->count; i++) {
+                    list[count++] = ans->addresses[i];
+                }
+            }
+            else if (ans->status != N_NET_LOOKUP_OK) {
+                last_status = ans->status;
+            }
+            n_free(ans);
+            if (is_last) {
+                break;
+            }
+            continue;
+        }
+        if (r != -N_ERR_NOT_READY) {
+            last_status = N_NET_LOOKUP_UNREACHABLE;
+            break;
+        }
+        struct n_completion ev[4];
+        n_result woke;
+        Py_BEGIN_ALLOW_THREADS
+        woke = _PyOS_NocturneWaitEvents(cq, ev, 4, N_CLOCK_NEVER);
+        Py_END_ALLOW_THREADS
+        if (woke == -N_ERR_CANCELLED) {
+            if (PyErr_CheckSignals() < 0) {
+                signal_abort = true;
+                break;
+            }
+            continue;
+        }
+        if (woke < 0) {
+            last_status = N_NET_LOOKUP_UNREACHABLE;
+            break;
+        }
+    }
+
+    n_net_task_end(task);
+    n_handle_close(cq);
+
+    if (signal_abort) {
+        PyMem_Free(list);
+        return -1;
+    }
+    if (failed_mem) {
+        PyMem_Free(list);
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (count > 0) {
+        if (count > 1) {
+            n_handle net = _Py_nocturne_net_handle();
+            if (net != 0) {
+                (void)n_net_sort(net, list, (uint64_t)count, 0);
+            }
+        }
+        *out = list;
+        return (Py_ssize_t)count;
+    }
+
+    PyMem_Free(list);
+    int code;
+    switch (last_status) {
+    case N_NET_LOOKUP_OK:
+    case N_NET_LOOKUP_NODATA: code = EAI_NODATA; break;
+    case N_NET_LOOKUP_NXDOMAIN:
+    case N_NET_LOOKUP_FORMAT: code = EAI_NONAME; break;
+    case N_NET_LOOKUP_SERVFAIL:
+    case N_NET_LOOKUP_REFUSED:
+    case N_NET_LOOKUP_TIMEOUT:
+    case N_NET_LOOKUP_UNREACHABLE: code = EAI_AGAIN; break;
+    case N_NET_LOOKUP_RESOURCE: code = EAI_MEMORY; break;
+    default: code = EAI_FAIL; break;
+    }
+    set_gaierror(state, code);
+    return -1;
 }
 
 /* host の名前の文字（str は IDNA で）。*bytes は放す物（NULL 可）。NULL は例外つき。 */
@@ -438,7 +573,7 @@ parse_address(socket_state *state, int family, PyObject *object, const char *cal
     if (scope_id != 0) {
         ip.zone = scope_id;
     }
-    *out = (struct n_net_endpoint){.ip = ip, .port = (uint16_t)port};
+    *out = (struct n_net_endpoint){.ip = ip, .port = (uint64_t)port};
     return 0;
 }
 
@@ -451,8 +586,8 @@ sock_endpoint(const sock_object *s, struct n_net_endpoint e)
         if (is_mapped(&e.ip)) {
             e.ip = ip_v4(e.ip.bytes[12], e.ip.bytes[13], e.ip.bytes[14], e.ip.bytes[15]);
         }
-        else if (n_net_ip_is_unspecified(&e.ip)) {
-            e.ip = (struct n_net_ip){.family = N_NET_FAMILY_ANY};
+        else if (ip_is_unspecified(&e.ip)) {
+            e.ip = (struct n_net_ip){.family = N_NET_ANY};
         }
     }
     return e;
@@ -479,14 +614,13 @@ sock_address(socket_state *state, const sock_object *s, PyObject *object, const 
 static bool
 same_endpoint(const struct n_net_endpoint *a, const struct n_net_endpoint *b)
 {
-    return a->port == b->port && n_net_ip_equal(&a->ip, &b->ip);
+    return a->port == b->port && ip_equal(&a->ip, &b->ip);
 }
 
 /* ---- 待ち ---- */
 
-/* socket の handle への呼出しの一度：結果か、deadline（0：待たない）が先に来れば -N_ERR_NOT_READY か
-   -N_ERR_TIMEOUT。 */
-typedef n_result (*sock_try)(int32_t h, void *data, uint64_t deadline);
+/* socket の handle への非ブロッキング呼出し：結果か、まだ準備できていなければ -N_ERR_NOT_READY。 */
+typedef n_result (*sock_try)(n_handle h, void *data);
 
 static uint64_t
 sock_deadline(const sock_object *s)
@@ -503,20 +637,19 @@ not_yet(n_result r)
     return r == -N_ERR_NOT_READY || r == -N_ERR_TIMEOUT;
 }
 
-/* 済むか socket の timeout が過ぎるまで h に call を繰り返し、間に interest（N_EVENT_*）を GIL を放して待つ。結果か、
+/* 済むか socket の timeout が過ぎるまで h に call を繰り返し、間に interest（N_SOCKET_*）を GIL を放して待つ。結果か、
    例外つきの -1：待たない socket は BlockingIOError、TimeoutError、OSError、SIGINT の処理の例外。 */
 static n_result
-sock_call(sock_object *s, int32_t h, uint32_t interest, sock_try call, void *data)
+sock_call(sock_object *s, n_handle h, uint64_t interest, sock_try call, void *data)
 {
     uint64_t deadline = sock_deadline(s);
     for (;;) {
-        bool interruptible = deadline != 0 && _PyOS_NocturneInterruptible();
         bool interrupted = false;
         n_result r;
         Py_BEGIN_ALLOW_THREADS
         for (;;) {
-            r = call(h, data, interruptible ? 0 : deadline);
-            if (!interruptible || !not_yet(r)) {
+            r = call(h, data);
+            if (deadline == 0 || !not_yet(r)) {
                 break;
             }
             int woke = _PyOS_NocturneWait(h, interest | N_EVENT_CLOSED, NULL, 0, deadline);
@@ -567,30 +700,35 @@ sock_check(sock_object *s)
     return 0;
 }
 
-/* UDP の socket の handle。まだ無ければ bind() の端（無ければ空いた port）に立てる。 */
-static int32_t
+/* UDP の socket の handle。まだ無ければ bind() の端（無ければ空いた port）に立てる。失敗は 0。 */
+static n_handle
 udp_handle(sock_object *s)
 {
     if (sock_check(s) < 0) {
-        return -1;
+        return 0;
     }
-    int32_t h = _Py_fd_handle(s->fd);
-    if (h >= 0) {
+    n_handle h = _Py_fd_handle(s->fd);
+    if (h != 0) {
         return h;
     }
-    struct n_net_endpoint at = s->has_bound ? s->bound : sock_unbound(s);
-    n_udp udp;
-    n_result r = n_udp_open(&at, &udp);
-    if (r < 0) {
-        set_error(r);
-        return -1;
+    n_handle net = _Py_nocturne_net_handle();
+    if (net == 0) {
+        errno = ENETDOWN;
+        PyErr_SetFromErrno(PyExc_OSError);
+        return 0;
     }
-    h = udp.handle;
+    struct n_net_udp_open req = {.local = s->has_bound ? s->bound : sock_unbound(s)};
+    n_result r = n_handle_call(net, N_NET_UDP_OPEN, &req, sizeof req);
+    if (r <= 0) {
+        set_error(r < 0 ? r : -N_ERR_IO);
+        return 0;
+    }
+    h = (n_handle)r;
     if (_Py_fd_attach(s->fd, h) < 0) {
         /* ほかのスレッドが先に付けた */
-        n_handle_close((n_handle){h});
+        n_handle_close(h);
         h = _Py_fd_handle(s->fd);
-        if (h < 0) {
+        if (h == 0) {
             PyErr_SetFromErrno(PyExc_OSError);
         }
     }
@@ -612,15 +750,15 @@ sock_set_timeout(sock_object *s, PyTime_t timeout)
 /* TCP の socket の選び：handle（接続か listener）のものか、handle の前に置いたもの。handle があれば 1、無ければ 0、
    例外つきの -1。 */
 static int
-sock_tcp_options(sock_object *s, struct n_tcp_options *out)
+sock_tcp_options(sock_object *s, struct n_net_tcp_options *out)
 {
-    int32_t h = _Py_fd_handle(s->fd);
-    if (h < 0) {
+    n_handle h = _Py_fd_handle(s->fd);
+    if (h == 0) {
         *out = s->options;
         return 0;
     }
-    out->bytes = sizeof *out;
-    n_result r = n_tcp_configure((n_tcp){h}, NULL, out);
+    struct n_net_tcp_options_request req = {.set = NULL, .was = out};
+    n_result r = n_handle_call(h, N_TCP_OPTIONS, &req, sizeof req);
     if (r < 0) {
         set_error(r);
         return -1;
@@ -630,15 +768,16 @@ sock_tcp_options(sock_object *s, struct n_tcp_options *out)
 
 /* 選びを handle に置くか、handle が無ければ handle ができた時に置く分として持つ。0 か、例外つきの -1。 */
 static int
-sock_set_tcp_options(sock_object *s, const struct n_tcp_options *set)
+sock_set_tcp_options(sock_object *s, const struct n_net_tcp_options *set)
 {
-    int32_t h = _Py_fd_handle(s->fd);
-    if (h < 0) {
+    n_handle h = _Py_fd_handle(s->fd);
+    if (h == 0) {
         s->options = *set;
         s->options_kept = true;
         return 0;
     }
-    n_result r = n_tcp_configure((n_tcp){h}, set, NULL);
+    struct n_net_tcp_options_request req = {.set = set, .was = NULL};
+    n_result r = n_handle_call(h, N_TCP_OPTIONS, &req, sizeof req);
     if (r < 0) {
         set_error(r);
         return -1;
@@ -649,16 +788,20 @@ sock_set_tcp_options(sock_object *s, const struct n_tcp_options *set)
 /* できたばかりの TCP の handle を socket に付ける：handle の前に置いた選びを置いてから。0 か、例外つきの -1（h は
    閉じた）。 */
 static int
-tcp_attach(sock_object *s, int32_t h)
+tcp_attach(sock_object *s, n_handle h)
 {
-    n_result r = s->options_kept ? n_tcp_configure((n_tcp){h}, &s->options, NULL) : 0;
+    n_result r = 0;
+    if (s->options_kept) {
+        struct n_net_tcp_options_request req = {.set = &s->options, .was = NULL};
+        r = n_handle_call(h, N_TCP_OPTIONS, &req, sizeof req);
+    }
     if (r < 0) {
-        n_handle_close((n_handle){h});
+        n_handle_close(h);
         set_error(r);
         return -1;
     }
     if (_Py_fd_attach(s->fd, h) < 0) {
-        n_handle_close((n_handle){h});
+        n_handle_close(h);
         PyErr_SetFromErrno(PyExc_OSError);
         return -1;
     }
@@ -708,21 +851,21 @@ sock_init(PyObject *self, PyObject *args, PyObject *kwargs)
             PyErr_SetFromErrno(PyExc_OSError);
             return -1;
         }
-        if (kind != N_KIND_TCP && kind != N_KIND_UDP) {
+        if (kind != _PY_FD_TCP && kind != _PY_FD_UDP) {
             errno = ENOTSOCK;
             PyErr_SetFromErrno(PyExc_OSError);
             return -1;
         }
-        int32_t h = _Py_fd_handle(fd);
-        known = h >= 0 && n_net_endpoints((n_handle){h}, &local, &remote) >= 0;
+        n_handle h = _Py_fd_handle(fd);
+        known = h != 0 && net_endpoints(h, &local, &remote) >= 0;
         if (family == -1) {
-            family = known && local.ip.family != N_NET_FAMILY_IPV4 ? AF_INET6 : AF_INET;
+            family = known && local.ip.family != N_NET_IPV4 ? AF_INET6 : AF_INET;
         }
         if (type == -1) {
-            type = kind == N_KIND_TCP ? SOCK_STREAM : SOCK_DGRAM;
+            type = kind == _PY_FD_TCP ? SOCK_STREAM : SOCK_DGRAM;
         }
         if (proto == -1) {
-            proto = kind == N_KIND_TCP ? IPPROTO_TCP : IPPROTO_UDP;
+            proto = kind == _PY_FD_TCP ? IPPROTO_TCP : IPPROTO_UDP;
         }
     }
     else {
@@ -741,10 +884,10 @@ sock_init(PyObject *self, PyObject *args, PyObject *kwargs)
             return -1;
         }
         if (type == SOCK_STREAM && (proto == 0 || proto == IPPROTO_TCP)) {
-            kind = N_KIND_TCP;
+            kind = _PY_FD_TCP;
         }
         else if (type == SOCK_DGRAM && (proto == 0 || proto == IPPROTO_UDP)) {
-            kind = N_KIND_UDP;
+            kind = _PY_FD_UDP;
         }
         else {
             errno = type == SOCK_STREAM || type == SOCK_DGRAM ? EPROTONOSUPPORT : EPROTOTYPE;
@@ -765,9 +908,9 @@ sock_init(PyObject *self, PyObject *args, PyObject *kwargs)
     s->type = type;
     s->proto = proto;
     s->has_bound = s->has_peer = s->read_shut = false;
-    /* listener の handle の相手の端はどの族でもない（n_net_endpoints） */
-    s->listener = s->listening = known && kind == N_KIND_TCP && remote.ip.family == N_NET_FAMILY_ANY;
-    s->only_v6 = !known || local.ip.family == N_NET_FAMILY_IPV6;
+    /* listener の handle の相手の端はどの族でもない（N_SOCKET_ENDPOINTS） */
+    s->listener = s->listening = known && kind == _PY_FD_TCP && remote.ip.family == N_NET_ANY;
+    s->only_v6 = !known || local.ip.family == N_NET_IPV6;
     s->reuse_address = 0;
     s->options = tcp_options_start;
     s->options_kept = false;
@@ -843,13 +986,9 @@ is_tcp(const sock_object *s)
 
 /* 接続を一つ受け、その TCP のハンドルの番号を返す。 */
 static n_result
-try_accept(int32_t h, void *data, uint64_t deadline)
+try_accept(n_handle h, void *data)
 {
-    n_tcp accepted;
-    n_result r = deadline == 0 ? n_tcp_accept((n_tcp){h}, (struct n_net_endpoint *)data, &accepted)
-                               : n_tcp_accept_until((n_tcp){h}, (struct n_net_endpoint *)data, deadline, NULL, 0,
-                                                    &accepted);
-    return r < 0 ? r : accepted.handle;
+    return n_handle_call(h, N_TCP_ACCEPT, (struct n_net_endpoint *)data, sizeof(struct n_net_endpoint));
 }
 
 static PyObject *
@@ -867,18 +1006,22 @@ sock_accept(PyObject *self, PyObject *Py_UNUSED(ignored))
         errno = EINVAL;
         return PyErr_SetFromErrno(PyExc_OSError);
     }
-    int32_t h = _Py_fd_handle(s->fd);
-    if (h < 0) {
+    n_handle h = _Py_fd_handle(s->fd);
+    if (h == 0) {
         return PyErr_SetFromErrno(PyExc_OSError);
     }
     struct n_net_endpoint remote = {0};
-    n_result c = sock_call(s, h, N_EVENT_RECEIVABLE, try_accept, &remote);
-    if (c < 0) {
+    n_result c = sock_call(s, h, N_SOCKET_RECEIVABLE, try_accept, &remote);
+    if (c <= 0) {
+        if (c == 0) {
+            errno = EIO;
+            PyErr_SetFromErrno(PyExc_OSError);
+        }
         return NULL;
     }
-    int fd = _Py_fd_adopt((int32_t)c, 1, 1);
+    int fd = _Py_fd_adopt((n_handle)c, 1, 1);
     if (fd < 0) {
-        n_handle_close((n_handle){(int32_t)c});
+        n_handle_close((n_handle)c);
         return PyErr_SetFromErrno(PyExc_OSError);
     }
     PyObject *address = make_address(s->family, &remote);
@@ -894,19 +1037,27 @@ sock_accept(PyObject *self, PyObject *Py_UNUSED(ignored))
 static int
 tcp_listener(sock_object *s, int backlog)
 {
-    if (_Py_fd_handle(s->fd) >= 0) {
+    if (_Py_fd_handle(s->fd) != 0) {
         errno = EISCONN;
         PyErr_SetFromErrno(PyExc_OSError);
         return -1;
     }
-    struct n_net_endpoint at = s->has_bound ? s->bound : sock_unbound(s);
-    n_tcp listener;
-    n_result r = n_tcp_listen(&at, (uint32_t)backlog, &listener);
-    if (r < 0) {
-        set_error(r);
+    n_handle net = _Py_nocturne_net_handle();
+    if (net == 0) {
+        errno = ENETDOWN;
+        PyErr_SetFromErrno(PyExc_OSError);
         return -1;
     }
-    if (tcp_attach(s, listener.handle) < 0) {
+    struct n_net_tcp_listen req = {
+        .local = s->has_bound ? s->bound : sock_unbound(s),
+        .backlog = (uint64_t)(backlog > 0 ? backlog : 0),
+    };
+    n_result r = n_handle_call(net, N_NET_TCP_LISTEN, &req, sizeof req);
+    if (r <= 0) {
+        set_error(r < 0 ? r : -N_ERR_IO);
+        return -1;
+    }
+    if (tcp_attach(s, (n_handle)r) < 0) {
         return -1;
     }
     s->listener = true;
@@ -925,14 +1076,14 @@ sock_bind(PyObject *self, PyObject *object)
     if (PySys_Audit("socket.bind", "OO", self, object) < 0) {
         return NULL;
     }
-    if (s->has_bound || _Py_fd_handle(s->fd) >= 0) {
+    if (s->has_bound || _Py_fd_handle(s->fd) != 0) {
         errno = EINVAL;
         return PyErr_SetFromErrno(PyExc_OSError);
     }
     s->bound = at;
     s->has_bound = true;
     if (!is_tcp(s)) {
-        if (udp_handle(s) < 0) {
+        if (udp_handle(s) == 0) {
             s->has_bound = false;
             return NULL;
         }
@@ -987,15 +1138,14 @@ connect_failed(int code, int *error)
 static int
 sock_tcp_connect(sock_object *s, struct n_net_endpoint at, int *error)
 {
-    int32_t h = _Py_fd_handle(s->fd);
-    if (h >= 0 && (!s->listener || s->listening)) {
-        return connect_failed(!s->listener && n_tcp_result((n_tcp){h}) == -N_ERR_NOT_READY ? EALREADY : EISCONN, error);
+    n_handle h = _Py_fd_handle(s->fd);
+    if (h != 0 && (!s->listener || s->listening)) {
+        return connect_failed(!s->listener && tcp_result(h) < 0 ? EALREADY : EISCONN, error);
     }
-    struct n_net_endpoint local;
-    const struct n_net_endpoint *from = NULL;
-    if (h >= 0) {
+    struct n_net_tcp_connect req = {.remote = at};
+    if (h != 0) {
         /* bind() した socket：listener を閉じ、その手元の端から繋ぐ */
-        n_result r = n_net_endpoints((n_handle){h}, &local, NULL);
+        n_result r = net_endpoints(h, &req.local, NULL);
         if (r < 0) {
             set_error(r);
             return -1;
@@ -1004,34 +1154,36 @@ sock_tcp_connect(sock_object *s, struct n_net_endpoint at, int *error)
             PyErr_SetFromErrno(PyExc_OSError);
             return -1;
         }
-        n_handle_close((n_handle){h});
+        n_handle_close(h);
         s->listener = false;
-        from = &local;
     }
-    n_tcp connection;
-    n_result connected = n_tcp_connect(&at, from, &connection);
-    if (connected < 0) {
-        return connect_failed(net_errno(connected), error);
+    n_handle net = _Py_nocturne_net_handle();
+    if (net == 0) {
+        return connect_failed(ENETDOWN, error);
     }
-    h = connection.handle;
+    n_result connected = n_handle_call(net, N_NET_TCP_CONNECT, &req, sizeof req);
+    if (connected <= 0) {
+        return connect_failed(net_errno(connected < 0 ? connected : -N_ERR_IO), error);
+    }
+    h = (n_handle)connected;
     if (tcp_attach(s, h) < 0) {
         return -1;
     }
     uint64_t deadline = sock_deadline(s);
     for (;;) {
-        n_result result = n_tcp_result((n_tcp){h});
-        if (result == 0) {
+        int tr = tcp_result(h);
+        if (tr == 0) {
             return 0;
         }
-        if (result != -N_ERR_NOT_READY) {
-            return connect_failed(net_errno(result), error);
+        if (tr > 0) {
+            return connect_failed(tr, error);
         }
         if (s->timeout == 0) {
             return connect_failed(EINPROGRESS, error);
         }
         int woke;
         Py_BEGIN_ALLOW_THREADS
-        woke = _PyOS_NocturneWait(h, N_EVENT_SENDABLE | N_EVENT_CLOSED, NULL, 0, deadline);
+        woke = _PyOS_NocturneWait(h, N_SOCKET_SENDABLE | N_EVENT_CLOSED, NULL, 0, deadline);
         Py_END_ALLOW_THREADS
         if (woke < 0) {
             if (PyErr_CheckSignals() < 0) {
@@ -1040,7 +1192,7 @@ sock_tcp_connect(sock_object *s, struct n_net_endpoint at, int *error)
         }
         else if (woke == 0) {
             /* 諦めた呼出しが握手を終える */
-            (void)n_tcp_abort((n_tcp){h});
+            (void)n_handle_call(h, N_TCP_ABORT, NULL, 0);
             return connect_failed(ETIMEDOUT, error);
         }
     }
@@ -1060,7 +1212,7 @@ sock_connect_common(sock_object *s, PyObject *object, int *error)
     if (is_tcp(s)) {
         return sock_tcp_connect(s, at, error);
     }
-    if (udp_handle(s) < 0) {
+    if (udp_handle(s) == 0) {
         return -1;
     }
     s->peer = at;
@@ -1125,13 +1277,13 @@ sock_getsockname(PyObject *self, PyObject *Py_UNUSED(ignored))
     if (sock_check(s) < 0) {
         return NULL;
     }
-    int32_t h = _Py_fd_handle(s->fd);
+    n_handle h = _Py_fd_handle(s->fd);
     struct n_net_endpoint local;
-    if (h < 0) {
+    if (h == 0) {
         local = s->has_bound ? s->bound : sock_unbound(s);
     }
     else {
-        n_result r = n_net_endpoints((n_handle){h}, &local, NULL);
+        n_result r = net_endpoints(h, &local, NULL);
         if (r < 0) {
             return set_error(r);
         }
@@ -1153,13 +1305,13 @@ sock_getpeername(PyObject *self, PyObject *Py_UNUSED(ignored))
         }
         return make_address(s->family, &s->peer);
     }
-    int32_t h = s->listener ? -1 : _Py_fd_handle(s->fd);
-    if (h < 0) {
+    n_handle h = s->listener ? 0 : _Py_fd_handle(s->fd);
+    if (h == 0) {
         errno = ENOTCONN;
         return PyErr_SetFromErrno(PyExc_OSError);
     }
     struct n_net_endpoint remote;
-    n_result r = n_net_endpoints((n_handle){h}, NULL, &remote);
+    n_result r = net_endpoints(h, NULL, &remote);
     if (r < 0) {
         return set_error(r);
     }
@@ -1192,15 +1344,15 @@ sock_getsockopt(PyObject *self, PyObject *args)
     }
     else if (level == SOL_SOCKET && option == SO_ERROR) {
         /* 接続の終わり方。待たない connect はここで知る */
-        int32_t h = is_tcp(s) && !s->listener ? _Py_fd_handle(s->fd) : -1;
-        n_result result = h >= 0 ? n_tcp_result((n_tcp){h}) : 0;
-        value = result < 0 && result != -N_ERR_NOT_READY ? net_errno(result) : 0;
+        n_handle h = is_tcp(s) && !s->listener ? _Py_fd_handle(s->fd) : 0;
+        int tr = h != 0 ? tcp_result(h) : 0;
+        value = tr > 0 ? tr : 0;
     }
     else if (level == IPPROTO_IPV6 && option == IPV6_V6ONLY && s->family == AF_INET6) {
         value = s->only_v6;
     }
     else if (is_tcp(s) && is_tcp_option(level, option)) {
-        struct n_tcp_options o;
+        struct n_net_tcp_options o;
         if (sock_tcp_options(s, &o) < 0) {
             return NULL;
         }
@@ -1209,7 +1361,7 @@ sock_getsockopt(PyObject *self, PyObject *args)
         case SO_KEEPALIVE: value = o.keepalive_on != 0; break;
         case TCP_KEEPIDLE: value = (long long)(o.keepalive_idle / NS_PER_SECOND); break;
         case TCP_KEEPINTVL: value = (long long)(o.keepalive_interval / NS_PER_SECOND); break;
-        case TCP_KEEPCNT: value = o.keepalive_probes; break;
+        case TCP_KEEPCNT: value = (long long)o.keepalive_probes; break;
         /* handle の前の 0 はシステムが決める大きさ */
         case SO_SNDBUF: value = (long long)o.send_bytes; break;
         default: value = (long long)o.receive_bytes; break;
@@ -1258,7 +1410,7 @@ sock_setsockopt(PyObject *self, PyObject *args)
     }
     if (level == IPPROTO_IPV6 && option == IPV6_V6ONLY && s->family == AF_INET6) {
         /* 立った後の socket の族は変わらない */
-        if (_Py_fd_handle(s->fd) >= 0) {
+        if (_Py_fd_handle(s->fd) != 0) {
             errno = EINVAL;
             return PyErr_SetFromErrno(PyExc_OSError);
         }
@@ -1270,12 +1422,11 @@ sock_setsockopt(PyObject *self, PyObject *args)
         return PyErr_SetFromErrno(PyExc_OSError);
     }
     bool flag = option == TCP_NODELAY || option == SO_KEEPALIVE;
-    if (!flag && (value <= 0 || (unsigned long long)value > UINT64_MAX / NS_PER_SECOND ||
-                  (option == TCP_KEEPCNT && value > UINT32_MAX))) {
+    if (!flag && (value <= 0 || (unsigned long long)value > UINT64_MAX / NS_PER_SECOND)) {
         errno = EINVAL;
         return PyErr_SetFromErrno(PyExc_OSError);
     }
-    struct n_tcp_options o;
+    struct n_net_tcp_options o;
     int held = sock_tcp_options(s, &o);
     if (held < 0) {
         return NULL;
@@ -1289,7 +1440,7 @@ sock_setsockopt(PyObject *self, PyObject *args)
     case SO_KEEPALIVE: o.keepalive_on = value != 0; break;
     case TCP_KEEPIDLE: o.keepalive_idle = (uint64_t)value * NS_PER_SECOND; break;
     case TCP_KEEPINTVL: o.keepalive_interval = (uint64_t)value * NS_PER_SECOND; break;
-    case TCP_KEEPCNT: o.keepalive_probes = (uint32_t)value; break;
+    case TCP_KEEPCNT: o.keepalive_probes = (uint64_t)value; break;
     case SO_SNDBUF: o.send_bytes = (uint64_t)value; break;
     default: o.receive_bytes = (uint64_t)value; break;
     }
@@ -1368,26 +1519,35 @@ struct transfer {
 };
 
 static n_result
-try_tcp_recv(int32_t h, void *data, uint64_t deadline)
+try_tcp_recv(n_handle h, void *data)
 {
     struct transfer *t = data;
-    return n_tcp_receive_until((n_tcp){h}, (uint8_t *)t->buf, t->len, deadline, NULL, 0);
+    struct n_net_tcp_receive req = {.data = t->buf, .bytes = t->len};
+    return n_handle_call(h, N_TCP_RECEIVE, &req, sizeof req);
 }
 
 static n_result
-try_udp_recv(int32_t h, void *data, uint64_t deadline)
+try_udp_recv(n_handle h, void *data)
 {
     struct transfer *t = data;
-    struct n_udp_received info = {.bytes = sizeof info};
-    n_result r = n_udp_receive_until((n_udp){h}, (uint8_t *)t->buf, t->len, &info, deadline, NULL, 0);
-    if (r >= 0) {
-        t->address = info.from;
-        /* 長い datagram は buf に入った分だけ */
-        if ((uint64_t)r > t->len) {
-            r = (n_result)t->len;
+    for (;;) {
+        struct n_net_received rec = {.data = t->buf, .capacity = t->len};
+        struct n_net_receive_list list = {.list = &rec, .count = 1};
+        n_result r = n_handle_call(h, N_UDP_RECEIVE, &list, sizeof list);
+        if (r < 0) {
+            return r;
         }
+        if (r == 0) {
+            return -N_ERR_NOT_READY;
+        }
+        if (rec.reason != N_NET_OK) {
+            /* ICMP 等の非同期エラー通知は読み飛ばして次の datagram を受ける */
+            continue;
+        }
+        t->address = rec.from;
+        /* 長い datagram は buf に入った分だけ */
+        return (n_result)(rec.bytes > t->len ? t->len : rec.bytes);
     }
-    return r;
 }
 
 /* 流れのバイトか、一つの datagram（繋いだ UDP の socket は繋いだ相手のものだけ）とその送り手（from、NULL：要らない）
@@ -1403,8 +1563,8 @@ sock_receive(sock_object *s, char *buf, size_t len, struct n_net_endpoint *from)
     }
     struct transfer t = {.buf = buf, .len = len};
     if (is_tcp(s)) {
-        int32_t h = s->listener ? -1 : _Py_fd_handle(s->fd);
-        if (h < 0) {
+        n_handle h = s->listener ? 0 : _Py_fd_handle(s->fd);
+        if (h == 0) {
             errno = ENOTCONN;
             PyErr_SetFromErrno(PyExc_OSError);
             return -1;
@@ -1412,14 +1572,14 @@ sock_receive(sock_object *s, char *buf, size_t len, struct n_net_endpoint *from)
         if (len == 0) {
             return 0;
         }
-        return sock_call(s, h, N_EVENT_RECEIVABLE, try_tcp_recv, &t);
+        return sock_call(s, h, N_SOCKET_RECEIVABLE, try_tcp_recv, &t);
     }
-    int32_t h = udp_handle(s);
-    if (h < 0) {
+    n_handle h = udp_handle(s);
+    if (h == 0) {
         return -1;
     }
     for (;;) {
-        n_result r = sock_call(s, h, N_EVENT_RECEIVABLE, try_udp_recv, &t);
+        n_result r = sock_call(s, h, N_SOCKET_RECEIVABLE, try_udp_recv, &t);
         if (r < 0) {
             return -1;
         }
@@ -1565,28 +1725,25 @@ sock_recvfrom_into(PyObject *self, PyObject *args, PyObject *kwargs)
 }
 
 static n_result
-try_tcp_send(int32_t h, void *data, uint64_t deadline)
+try_tcp_send(n_handle h, void *data)
 {
     struct transfer *t = data;
-    return deadline == 0 ? n_tcp_send((n_tcp){h}, (const uint8_t *)t->buf, t->len, 0)
-                         : n_tcp_send_until((n_tcp){h}, (const uint8_t *)t->buf, t->len, 0, deadline, NULL, 0);
+    struct n_net_tcp_send req = {.data = t->buf, .bytes = t->len, .flags = 0};
+    return n_handle_call(h, N_TCP_SEND, &req, sizeof req);
 }
 
-/* 一つの datagram を送る。送りの輪に入らなければ deadline まで空きを待つ。 */
+/* 一つの datagram を送る。送れたらバイト数を返し、輪に空きが無ければ -N_ERR_NOT_READY。 */
 static n_result
-try_udp_send(int32_t h, void *data, uint64_t deadline)
+try_udp_send(n_handle h, void *data)
 {
     struct transfer *t = data;
-    for (;;) {
-        n_result r = n_udp_send((n_udp){h}, &t->address, (const uint8_t *)t->buf, t->len);
-        if (r != -N_ERR_NOT_READY || deadline == 0) {
-            return r;
-        }
-        n_result woke = n_net_wait((n_handle){h}, N_EVENT_SENDABLE, deadline, NULL, 0);
-        if (woke < 0) {
-            return woke;
-        }
+    struct n_net_send item = {.to = t->address, .data = t->buf, .bytes = t->len};
+    struct n_net_send_list list = {.list = &item, .count = 1};
+    n_result r = n_handle_call(h, N_UDP_SEND, &list, sizeof list);
+    if (r < 0) {
+        return r;
     }
+    return r == 0 ? -N_ERR_NOT_READY : (n_result)t->len;
 }
 
 /* buf の先頭を流れに、または全部を一つの datagram で to（NULL：繋いだ相手）へ送る：数か、例外つきの -1。 */
@@ -1603,13 +1760,13 @@ sock_send_bytes(sock_object *s, const char *buf, size_t len, const struct n_net_
             PyErr_SetFromErrno(PyExc_OSError);
             return -1;
         }
-        int32_t h = s->listener ? -1 : _Py_fd_handle(s->fd);
-        if (h < 0) {
+        n_handle h = s->listener ? 0 : _Py_fd_handle(s->fd);
+        if (h == 0) {
             errno = ENOTCONN;
             PyErr_SetFromErrno(PyExc_OSError);
             return -1;
         }
-        return sock_call(s, h, N_EVENT_SENDABLE, try_tcp_send, &t);
+        return sock_call(s, h, N_SOCKET_SENDABLE, try_tcp_send, &t);
     }
     if (to == NULL) {
         if (!s->has_peer) {
@@ -1619,12 +1776,12 @@ sock_send_bytes(sock_object *s, const char *buf, size_t len, const struct n_net_
         }
         to = &s->peer;
     }
-    int32_t h = udp_handle(s);
-    if (h < 0) {
+    n_handle h = udp_handle(s);
+    if (h == 0) {
         return -1;
     }
     t.address = *to;
-    return sock_call(s, h, N_EVENT_SENDABLE, try_udp_send, &t);
+    return sock_call(s, h, N_SOCKET_SENDABLE, try_udp_send, &t);
 }
 
 static PyObject *
@@ -1763,8 +1920,8 @@ sock_shutdown(PyObject *self, PyObject *object)
     if (sock_check(s) < 0) {
         return NULL;
     }
-    int32_t h = s->listener ? -1 : _Py_fd_handle(s->fd);
-    if (h < 0 && !(!is_tcp(s) && s->has_peer)) {
+    n_handle h = s->listener ? 0 : _Py_fd_handle(s->fd);
+    if (h == 0 && !(!is_tcp(s) && s->has_peer)) {
         errno = ENOTCONN;
         return PyErr_SetFromErrno(PyExc_OSError);
     }
@@ -1772,7 +1929,7 @@ sock_shutdown(PyObject *self, PyObject *object)
         s->read_shut = true;
     }
     if (how != SHUT_RD && is_tcp(s)) {
-        n_result r = n_tcp_finish((n_tcp){h});
+        n_result r = n_handle_call(h, N_TCP_FINISH, NULL, 0);
         if (r < 0) {
             return set_error(r);
         }
@@ -1957,10 +2114,10 @@ socket_getaddrinfo(PyObject *module, PyObject *args, PyObject *kwargs)
         /* 名前の無い host：AI_PASSIVE はどの住所でもない住所、ほかは loopback（RFC 6724 の順で IPv6 が先） */
         bool passive = flags & AI_PASSIVE;
         if (family != AF_INET) {
-            fixed[count++] = passive ? (struct n_net_ip){.family = N_NET_FAMILY_IPV6} : ipv6_loopback();
+            fixed[count++] = passive ? (struct n_net_ip){.family = N_NET_IPV6} : ipv6_loopback();
         }
         if (family != AF_INET6) {
-            fixed[count++] = passive ? (struct n_net_ip){.family = N_NET_FAMILY_IPV4} : ip_v4(127, 0, 0, 1);
+            fixed[count++] = passive ? (struct n_net_ip){.family = N_NET_IPV4} : ip_v4(127, 0, 0, 1);
         }
     }
     else {
@@ -2059,11 +2216,11 @@ socket_getnameinfo(PyObject *module, PyObject *args)
     if (!ip_parse(host, &ip)) {
         return set_gaierror(state, EAI_NONAME);
     }
-    if (ip.family == N_NET_FAMILY_IPV4 && PyTuple_GET_SIZE(address) != 2) {
+    if (ip.family == N_NET_IPV4 && PyTuple_GET_SIZE(address) != 2) {
         PyErr_SetString(PyExc_OSError, "IPv4 sockaddr must be 2 tuple");
         return NULL;
     }
-    if (ip.family == N_NET_FAMILY_IPV6 && scope_id != 0) {
+    if (ip.family == N_NET_IPV6 && scope_id != 0) {
         ip.zone = scope_id;
     }
     /* 逆引きは無い：数の形。名前を求めるなら失敗する */
@@ -2114,7 +2271,7 @@ socket_gethostbyname_ex(PyObject *module, PyObject *args)
             goto done;
         }
     }
-    else if (literal.family != N_NET_FAMILY_IPV4) {
+    else if (literal.family != N_NET_IPV4) {
         set_gaierror(state, EAI_FAMILY);
         goto done;
     }
@@ -2160,7 +2317,7 @@ socket_gethostbyaddr(PyObject *module, PyObject *args)
         ip = list[0];
         PyMem_Free(list);
     }
-    if (n_net_ip_is_loopback(&ip)) {
+    if (ip_is_loopback(&ip)) {
         /* RFC 6761 の 6.3：loopback の住所は機械そのもの、"localhost" */
         result = Py_BuildValue("(s[][N])", "localhost", ip_text(ip));
     }

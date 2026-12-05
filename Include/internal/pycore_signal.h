@@ -105,38 +105,35 @@ PyAPI_FUNC(void*) _PyOS_SigintEvent(void);
 #endif
 
 #ifdef __nocturne__
-#include <nocturne/core/events.h>
+#include <nocturne/core/queue.h>
 
-// Nocturne の Ctrl+C（Modules/signalmodule.c）：端末は Ctrl+C ごとに n_interrupts のチャネルへメッセージを送り、
-// インタープリターのスレッドの一つがそれを SIGINT として届ける。主のスレッドの待ちは、Windows の
-// _PyOS_SigintEvent() の待ちと同じく、それで止まる。
+// Nocturne の Ctrl+C（Modules/signalmodule.c）：制御チャンネル（N_COMMAND_INTERRUPT_SCHEMA）を
+// 監視するスレッドが SIGINT を配送し、主スレッドの待ちを中断する。
 
-// 呼んだスレッドの待ちが SIGINT で止まるか：端末が Ctrl+C を送る間の主のスレッド。
+// 呼んだスレッドの待ちが SIGINT で止まるか：制御チャンネル監視中の主スレッド。
 extern int _PyOS_NocturneInterruptible(void);
 
-// 止まれるスレッドで、ハンドル h（-1 は無し）が interest（N_EVENT_*）のどれかを知らせるか、番地 address（NULL は無し）
-// の語が expected でなくなるか、単調時計が deadline（N_CLOCK_NEVER は来ない）に着くか、SIGINT が届くまで待つ。
-// 1：ハンドルか語、0：締め切り、-1：SIGINT。ほかのスレッドは SIGINT なしに同じくハンドルか語を待つ。
-extern int _PyOS_NocturneWait(int32_t h, uint32_t interest,
-                              volatile uint32_t *address,
-                              uint32_t expected,
+// 止まれるスレッドで、ハンドル h（0 は無し）が interest のどれかを知らせるか、8 byte 揃えの 64 bit 番地
+// address（NULL は無し）の語が expected でなくなるか、単調時計が deadline（N_CLOCK_NEVER は来ない）に着くか、
+// SIGINT が届くまで待つ。1：ハンドルか語、0：締め切り、-1：SIGINT。
+extern int _PyOS_NocturneWait(n_handle h, uint64_t interest,
+                              const volatile uint64_t *address,
+                              uint64_t expected,
                               uint64_t deadline);
 
-// 止まれるスレッドで、呼び手のキューを n_events_wait で、SIGINT が届くまで待つ：キュー自身の通知の数（締め切りは 0）、
-// SIGINT は -N_ERR_CANCELLED、ほかの失敗はその結果コード。待ちはキューの token _PY_NOCTURNE_SIGINT_TOKEN を使う。ほかの
-// スレッドはただ待つ。
+// 止まれるスレッドで、呼び手の completion_queue を n_cq_wait で SIGINT が届くまで待つ：
+// キュー自身の完了の数（締め切りは 0）、SIGINT は -N_ERR_CANCELLED、ほかの失敗はその結果コード。
+// 待ちはキー _PY_NOCTURNE_SIGINT_TOKEN を使う。
 #define _PY_NOCTURNE_SIGINT_TOKEN (~0ULL)
-extern n_result _PyOS_NocturneWaitEvents(n_events queue,
-                                         struct n_notification *notifications,
-                                         size_t capacity, uint64_t deadline);
+extern n_result _PyOS_NocturneWaitEvents(n_handle cq,
+                                         struct n_completion *completions,
+                                         uint64_t capacity, uint64_t deadline);
 
-// 網の呼び出し（n_net_resolve など）の cancel に渡すチャネルの端を *cancel に書く。待ちが SIGINT で止まるスレッドでは、
-// SIGINT がその相手を閉じ、待ちは -N_ERR_CANCELLED で終わる。ほかのスレッドは handle -1（取り消し無し）。0 か、
-// errno つきの -1（SIGINT がもう来ていれば EINTR）。
+// 網の呼び出しの cancel に渡すチャンネル端を *cancel に書く（0 は取り消し無し）。
+// SIGINT が相手端を閉じる。0 か errno つきの -1（SIGINT 到達済みなら EINTR）。
 extern int _PyOS_NocturneNetCancel(n_handle *cancel);
 
-// 中核のライブラリーの n_line_read は端末の行を読む間 Ctrl+C を自分で受ける：Pause と Resume の間、インタープリターの
-// スレッドはチャネルから離れる。Pause は、そのスレッドが前に受けたものを届けてから戻る。
+// 対話行読み取りの前後で割り込み監視を一時停止・再開する。
 extern void _PyOS_NocturneInterruptsPause(void);
 extern void _PyOS_NocturneInterruptsResume(void);
 #endif

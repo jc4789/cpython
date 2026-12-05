@@ -19,8 +19,8 @@
 #  include <sys/resource.h>       // getrusage(RUSAGE_SELF)
 #endif
 #ifdef __nocturne__
-#  include <nocturne/core.h>           // n_app_cpu_ns(), n_clock_after()
-#  include "pycore_signal.h"      // _PyOS_NocturneWait()
+#  include <nocturne/core.h>           // n_handle_call(), n_clock_after()
+#  include "pycore_signal.h"           // _PyOS_NocturneWait()
 #endif
 #ifdef QUICKWIN
 # include <io.h>
@@ -1383,12 +1383,12 @@ py_process_time(time_module_state *state, PyTime_t *tp,
 #elif defined(__nocturne__)
     (void)state;
     if (info) {
-        info->implementation = "n_app_cpu_ns()";
+        info->implementation = "clock()";
         info->resolution = 1e-9;
         info->monotonic = 1;
         info->adjustable = 0;
     }
-    *tp = (PyTime_t)n_app_cpu_ns();
+    *tp = (PyTime_t)clock();
     return 0;
 #else
 
@@ -2308,14 +2308,14 @@ pysleep(PyTime_t timeout)
     uint64_t deadline = n_clock_after((uint64_t)timeout);
     if (timeout == 0) {
         Py_BEGIN_ALLOW_THREADS
-        n_yield();
+        n_handle_call(n_thread_self(), N_THREAD_YIELD, NULL, 0);
         Py_END_ALLOW_THREADS
         return 0;
     }
     for (;;) {
         int woken;
         Py_BEGIN_ALLOW_THREADS
-        woken = _PyOS_NocturneWait(-1, 0, NULL, 0, deadline);
+        woken = _PyOS_NocturneWait(0, 0, NULL, 0, deadline);
         Py_END_ALLOW_THREADS
         if (woken < 0) {
             if (PyErr_CheckSignals()) {

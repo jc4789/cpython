@@ -39,8 +39,8 @@ typedef struct _PySemaphore {
 #if defined(MS_WINDOWS)
     HANDLE platform_sem;
 #elif defined(__nocturne__)
-    // まだ取られていない目覚めの数。待ちはこの語で眠る（n_wait_on_address）
-    uint32_t count;
+    // まだ取られていない目覚めの数。待ちはこの 64 bit 語で眠る（n_wait_on_address）
+    _Alignas(8) uint64_t count;
 #elif defined(_Py_USE_SEMAPHORES)
     sem_t platform_sem;
 #else

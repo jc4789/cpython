@@ -2867,12 +2867,11 @@ _Py_wgetcwd(wchar_t *buf, size_t buflen)
 
 #ifdef __nocturne__
     char fname[_PY_PATH_MAX];
-    n_result folder = n_folder(fname, sizeof(fname) - 1);
-    if (folder < 0 || (size_t)folder > sizeof(fname) - 1) {
-        errno = folder < 0 ? (int)-folder : ENAMETOOLONG;
+    n_result folder = _Py_nocturne_getcwd(fname);
+    if (folder < 0) {
+        errno = (int)-folder;
         return NULL;
     }
-    fname[folder] = '\0';
 #else
     char fname[MAXPATHLEN];
     if (getcwd(fname, Py_ARRAY_LENGTH(fname)) == NULL)
@@ -3415,7 +3414,7 @@ _Py_IsValidFD(int fd)
     return (hfile != INVALID_HANDLE_VALUE
             && GetFileType(hfile) != FILE_TYPE_UNKNOWN);
 #elif defined(__nocturne__)
-    return _Py_fd_handle(fd) >= 0;
+    return _Py_fd_kind(fd) >= 0;
 #else
     struct stat st;
     return (fstat(fd, &st) == 0);
@@ -3504,6 +3503,10 @@ _Py_strerror(int code)
     }
     return result;
 
+#elif defined(__nocturne__)
+    char buf[256];
+    const char *message = _Py_nocturne_errno_text(code, buf, sizeof buf);
+    return PyUnicode_DecodeUTF8(message, (Py_ssize_t)strlen(message), errors);
 #else
     // strerror() implementation (usually not thread-safe)
     char *message = strerror(code);
@@ -3532,18 +3535,19 @@ _Py_isatty(int fd)
 #endif
 }
 
-/* C の流れの記述子。Nocturne で記述子を持つのは標準の流れだけ：stdin、stdout、stderr はアプリの入力、出力、記録の
-   流れ（n_input、n_output、n_log）を読み書きし、それが Python の記述子 0、1、2（Nocturne/descriptors.c）。 */
+/* C のストリームの記述子。Nocturne の番兵標準ストリーム（stdin/stdout/stderr）は 0/1/2。 */
 int
 _Py_stream_fd(FILE *stream)
 {
 #ifdef __nocturne__
-    n_result (*const standard[3])(n_handle *) = {n_input, n_output, n_log};
-    int fd = stream == stdin ? 0 : stream == stdout ? 1 : stream == stderr ? 2 : -1;
-    int h = n_stream_handle(stream);
-    n_handle given;
-    if (fd >= 0 && h >= 0 && standard[fd](&given) >= 0 && h == given.handle) {
-        return fd;
+    if (stream == _Py_nocturne_stdin) {
+        return 0;
+    }
+    if (stream == _Py_nocturne_stdout) {
+        return 1;
+    }
+    if (stream == _Py_nocturne_stderr) {
+        return 2;
     }
     errno = EBADF;
     return -1;
@@ -3552,13 +3556,13 @@ _Py_stream_fd(FILE *stream)
 #endif
 }
 
-/* C の流れが端末へつながるか。 */
+/* C のストリームが対話端末へつながるか。 */
 int
 _Py_stream_isatty(FILE *stream)
 {
 #ifdef __nocturne__
-    int h = n_stream_handle(stream);
-    return h >= 0 && n_terminal((n_handle){h});
+    int fd = _Py_stream_fd(stream);
+    return fd >= 0 && _Py_fd_isatty(fd) > 0;
 #else
     return _Py_isatty(fileno(stream));
 #endif

@@ -155,10 +155,10 @@ _PySemaphore_Wait(_PySemaphore *sema, PyTime_t timeout)
             wait, GetLastError(), sema->platform_sem);
     }
 #elif defined(__nocturne__)
-    // Windows と同じく、主のスレッドの待ちは SIGINT で止まる（_PyOS_NocturneWait）。
+    // 主スレッドの待ちは SIGINT で止まる（_PyOS_NocturneWait）。
     uint64_t deadline = timeout < 0 ? N_CLOCK_NEVER : n_clock_after((uint64_t)timeout);
     for (;;) {
-        uint32_t count = __atomic_load_n(&sema->count, __ATOMIC_ACQUIRE);
+        uint64_t count = __atomic_load_n(&sema->count, __ATOMIC_ACQUIRE);
         if (count > 0) {
             if (__atomic_compare_exchange_n(&sema->count, &count, count - 1, 0,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
@@ -167,7 +167,7 @@ _PySemaphore_Wait(_PySemaphore *sema, PyTime_t timeout)
             }
             continue;
         }
-        int woken = _PyOS_NocturneWait(-1, 0, &sema->count, 0, deadline);
+        int woken = _PyOS_NocturneWait(0, 0, &sema->count, 0, deadline);
         if (woken < 0) {
             res = Py_PARK_INTR;
             break;
@@ -269,7 +269,7 @@ _PySemaphore_Wakeup(_PySemaphore *sema)
     }
 #elif defined(__nocturne__)
     __atomic_add_fetch(&sema->count, 1, __ATOMIC_RELEASE);
-    n_wake_address((size_t)&sema->count, 1);
+    n_wake_address(&sema->count, 1);
 #elif defined(_Py_USE_SEMAPHORES)
     int err = sem_post(&sema->platform_sem);
     if (err != 0) {

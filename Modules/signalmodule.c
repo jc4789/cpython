@@ -20,7 +20,8 @@
 #  include "posixmodule.h"        // _PyLong_FromUid()
 #endif
 #ifdef __nocturne__
-#  include <nocturne/core.h>           // n_interrupts(), n_wait_on_address()
+#  include <nocturne/core.h>
+#  include "descriptors.h"
 #endif
 #ifdef MS_WINDOWS
 #  include "socketmodule.h"       // SOCKET_T
@@ -268,116 +269,188 @@ report_wakeup_send_error(void* data)
 #endif   /* MS_WINDOWS */
 
 #ifdef __nocturne__
-/* Nocturne の Ctrl+C（docs/nocturne-native-abi.md §4）。シェルは Ctrl+C ごとに、n_interrupts が名指すチャネルへ
-   メッセージを送る。インタープリターのスレッドの一つがそれを受け、まとめて ISO C の raise(SIGINT) で届ける（Windows の
-   コンソールの handler のスレッドと同じ）：Python が SIGINT を扱う間の handler は signal_handler、SIG_IGN は無視し、
-   SIG_DFL はアプリを終える。スレッドが動く間、アプリは Ctrl+C を引き受ける（n_interrupts_claim）：シェルはアプリを
-   止める代わりに知らせを送る。signal_handler は届けた数を `delivered` に数えて待ちを目覚めさせ、主のスレッドの待ちはその語を
-   見る（_PyOS_NocturneWait。Windows の待ちが sigint_event も待つのと同じ）。
-
-   中核のライブラリーの n_line_read は、端末の行を読む間 Ctrl+C を自分で受ける（Nocturne/descriptors.c の
-   _Py_terminal_line）。その前後でスレッドはチャネルから離れる：`pausers` は読み手を数え、スレッドは受けたものを
-   持たなくなると `parked` を立てる。止め、再開、終わりは、スレッドが待つ語 `generation` を変え、スレッドは待ちの
-   前後で語が変わらなかった時だけ Ctrl+C を受ける。 */
+/* Nocturne の Ctrl+C（core/command.h）：起動フレームの制御チャンネル（ctrl）に届く
+   N_COMMAND_INTERRUPT_SCHEMA を専用スレッドが受信し、SIGINT として配送する。
+   主スレッドの待ち（_PyOS_NocturneWait / _PyOS_NocturneWaitEvents）は N_TYPE_EVENT
+   （sigint_event）と 64 bit 番地起床で SIGINT に即応する。 */
 static struct {
-    uint32_t watcher;           /* スレッドの番号。無ければ 0 */
-    int stop;
-    uint32_t delivered;
-    uint32_t generation;
-    uint32_t pausers;
-    uint32_t parked;
-    int32_t main_queue;         /* 主のスレッドのイベントキュー、-1 */
-    int32_t net_end;            /* 主のスレッドの網の取り消しのチャネルの端、-1 */
-    int32_t net_peer;           /* その相手。届けると閉じる。-1 */
-} nocturne_sigint = {.main_queue = -1, .net_end = -1, .net_peer = -1};
+    n_handle watcher_thread;
+    _Alignas(8) uint64_t watcher_done;
+    _Alignas(8) uint64_t stop;
+    _Alignas(8) uint64_t delivered;
+    _Alignas(8) uint64_t pausers;
+    _Alignas(8) uint64_t parked;
+    n_handle sigint_event;
+    n_handle wake_event;
+    n_handle main_cq;
+    n_handle net_end;
+    n_handle net_peer;
+    const volatile uint64_t *main_wait_addr;
+} nocturne_sigint;
 
 static void
 nocturne_sigint_delivered(void)
 {
-    __atomic_add_fetch(&nocturne_sigint.delivered, 1, __ATOMIC_RELEASE);
-    n_wake_address((size_t)&nocturne_sigint.delivered, 0);
-    int32_t peer = __atomic_exchange_n(&nocturne_sigint.net_peer, -1, __ATOMIC_ACQ_REL);
-    if (peer >= 0) {
-        n_handle_close((n_handle){peer});
+    __atomic_add_fetch(&nocturne_sigint.delivered, 1, __ATOMIC_SEQ_CST);
+    const volatile uint64_t *wa = __atomic_load_n(&nocturne_sigint.main_wait_addr, __ATOMIC_SEQ_CST);
+    if (wa != NULL) {
+        n_wake_address(wa, UINT64_MAX);
+    }
+    if (nocturne_sigint.sigint_event > 0) {
+        (void)n_handle_call(nocturne_sigint.sigint_event, N_EVENT_SET, NULL, 0);
+    }
+    n_handle peer = __atomic_exchange_n(&nocturne_sigint.net_peer, 0, __ATOMIC_ACQ_REL);
+    if (peer > 0) {
+        n_handle_close(peer);
     }
 }
 
-/* キュー context は n_interrupts のチャネルを token 1 で見張る。 */
-static void
-nocturne_interrupt_watcher(void *context)
+static bool
+nocturne_drain_ctrl_interrupts(n_handle ctrl, bool *closed_out)
 {
-    n_events queue = {(int32_t)(intptr_t)context};
-    static const char name[] = "python Ctrl+C";
-    n_thread_name(name, sizeof name - 1);
+    bool got = false;
+    struct n_frame *f = NULL;
+    uint64_t cap = 0;
     for (;;) {
-        uint32_t generation = __atomic_load_n(&nocturne_sigint.generation, __ATOMIC_ACQUIRE);
+        n_result r = n_channel_take(ctrl, false, NULL, &f, &cap);
+        if (r == -N_ERR_NOT_READY) {
+            break;
+        }
+        if (r < 0) {
+            if (r == -N_ERR_CLOSED && closed_out != NULL) {
+                *closed_out = true;
+            }
+            break;
+        }
+        bool is_intr = n_frame_fits(f, (uint64_t)r) && n_frame_is(f, N_COMMAND_INTERRUPT_SCHEMA);
+        n_frame_close(f, (uint64_t)r);
+        if (is_intr) {
+            got = true;
+        }
+    }
+    n_free(f);
+    return got;
+}
+
+static void
+nocturne_interrupt_watcher(void *context, n_handle self)
+{
+    n_handle cq = (n_handle)(intptr_t)context;
+    n_handle ctrl = _Py_nocturne_ctrl();
+    static const char name[] = "python Ctrl+C";
+    (void)n_handle_call(self, N_THREAD_NAME, (void *)name, sizeof name - 1);
+    for (;;) {
         if (__atomic_load_n(&nocturne_sigint.stop, __ATOMIC_ACQUIRE)) {
             break;
         }
         if (__atomic_load_n(&nocturne_sigint.pausers, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&nocturne_sigint.parked, 1, __ATOMIC_RELEASE);
-            n_wake_address((size_t)&nocturne_sigint.parked, 0);
-            n_wait_on_address((size_t)&nocturne_sigint.generation, generation, N_CLOCK_NEVER);
+            n_wake_address(&nocturne_sigint.parked, UINT64_MAX);
+            (void)n_handle_call(nocturne_sigint.wake_event, N_EVENT_RESET, NULL, 0);
+            if (!__atomic_load_n(&nocturne_sigint.stop, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&nocturne_sigint.pausers, __ATOMIC_ACQUIRE)) {
+                struct n_completion ev[2];
+                (void)n_cq_wait(cq, ev, 2, 1, N_CLOCK_NEVER);
+            }
             continue;
         }
         __atomic_store_n(&nocturne_sigint.parked, 0, __ATOMIC_RELEASE);
-        if (n_events_watch_address(queue, (size_t)&nocturne_sigint.generation, generation, 2) < 0) {
-            continue;
-        }
-        struct n_notification notifications[2];
-        n_events_wait(queue, notifications, 2, N_CLOCK_NEVER);
-        n_events_unwatch(queue, 2);
-        if (__atomic_load_n(&nocturne_sigint.generation, __ATOMIC_ACQUIRE) != generation) {
-            continue;
-        }
-        if (n_interrupts_take()) {
+        (void)n_handle_call(nocturne_sigint.wake_event, N_EVENT_RESET, NULL, 0);
+        bool closed = false;
+        if (nocturne_drain_ctrl_interrupts(ctrl, &closed)) {
             raise(SIGINT);
         }
+        if (closed) {
+            break;
+        }
+        if (__atomic_load_n(&nocturne_sigint.stop, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&nocturne_sigint.pausers, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        struct n_completion ev[4];
+        (void)n_cq_wait(cq, ev, 4, 1, N_CLOCK_NEVER);
     }
-    n_handle_close((n_handle){queue.handle});
+    n_handle_close(cq);
+    __atomic_store_n(&nocturne_sigint.watcher_done, 1, __ATOMIC_RELEASE);
+    n_wake_address(&nocturne_sigint.watcher_done, UINT64_MAX);
 }
 
 static void
 nocturne_interrupts_start(void)
 {
-    n_channel interrupts;
-    if (n_interrupts(&interrupts) < 0) {
+    n_handle ctrl = _Py_nocturne_ctrl();
+    if (ctrl <= 0) {
         return;
     }
-    n_events queue;
-    if (n_events_create(&queue) < 0) {
+    n_handle job = _Py_nocturne_job();
+    n_handle cq = 0, sig_ev = 0, wake_ev = 0;
+    if (_Py_nocturne_cq_create(16, &cq) < 0) {
+        return;
+    }
+    if (n_object_create(N_TEXT(N_TYPE_EVENT), job, NULL, &sig_ev) < 0 ||
+        n_object_create(N_TEXT(N_TYPE_EVENT), job, NULL, &wake_ev) < 0) {
+        if (sig_ev > 0) n_handle_close(sig_ev);
+        if (wake_ev > 0) n_handle_close(wake_ev);
+        n_handle_close(cq);
+        return;
+    }
+    if (n_handle_watch(ctrl, N_CHANNEL_RECEIVABLE | N_EVENT_CLOSED, cq, 1) < 0 ||
+        n_handle_watch(wake_ev, N_EVENT_SIGNALED, cq, 2) < 0) {
+        n_handle_close(sig_ev);
+        n_handle_close(wake_ev);
+        n_handle_close(cq);
         return;
     }
     nocturne_sigint.stop = 0;
-    n_result thread = -1;
-    if (n_events_watch(queue, (n_handle){interrupts.handle}, N_EVENT_RECEIVABLE, 1) >= 0) {
-        thread = n_thread_create(nocturne_interrupt_watcher, (void *)(intptr_t)queue.handle, 0);
+    nocturne_sigint.watcher_done = 0;
+    nocturne_sigint.sigint_event = sig_ev;
+    nocturne_sigint.wake_event = wake_ev;
+    n_handle th = 0;
+    if (n_thread_create(job, nocturne_interrupt_watcher, (void *)(intptr_t)cq, 0, &th) < 0) {
+        nocturne_sigint.sigint_event = 0;
+        nocturne_sigint.wake_event = 0;
+        n_handle_close(sig_ev);
+        n_handle_close(wake_ev);
+        n_handle_close(cq);
+        return;
     }
-    if (thread > 0) {
-        nocturne_sigint.watcher = (uint32_t)thread;
-        /* シェルはアプリを止める代わりに Ctrl+C をここへ送る */
-        n_interrupts_claim();
-    }
-    else {
-        n_handle_close((n_handle){queue.handle});
-    }
+    nocturne_sigint.watcher_thread = th;
 }
 
 static void
 nocturne_interrupts_stop(void)
 {
-    if (!nocturne_sigint.watcher) {
+    if (nocturne_sigint.watcher_thread <= 0) {
         return;
     }
     __atomic_store_n(&nocturne_sigint.stop, 1, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&nocturne_sigint.generation, 1, __ATOMIC_RELEASE);
-    n_wake_address((size_t)&nocturne_sigint.generation, 0);
-    n_thread_join(nocturne_sigint.watcher);
-    nocturne_sigint.watcher = 0;
-    n_interrupts_release();
-    if (nocturne_sigint.main_queue >= 0) {
-        n_handle_close((n_handle){nocturne_sigint.main_queue});
-        nocturne_sigint.main_queue = -1;
+    if (nocturne_sigint.wake_event > 0) {
+        (void)n_handle_call(nocturne_sigint.wake_event, N_EVENT_SET, NULL, 0);
+    }
+    while (__atomic_load_n(&nocturne_sigint.watcher_done, __ATOMIC_ACQUIRE) == 0) {
+        n_wait_on_address(&nocturne_sigint.watcher_done, 0, N_CLOCK_NEVER);
+    }
+    n_handle_close(nocturne_sigint.watcher_thread);
+    nocturne_sigint.watcher_thread = 0;
+    if (nocturne_sigint.main_cq > 0) {
+        n_handle_close(nocturne_sigint.main_cq);
+        nocturne_sigint.main_cq = 0;
+    }
+    if (nocturne_sigint.sigint_event > 0) {
+        n_handle_close(nocturne_sigint.sigint_event);
+        nocturne_sigint.sigint_event = 0;
+    }
+    if (nocturne_sigint.wake_event > 0) {
+        n_handle_close(nocturne_sigint.wake_event);
+        nocturne_sigint.wake_event = 0;
+    }
+    n_handle peer = __atomic_exchange_n(&nocturne_sigint.net_peer, 0, __ATOMIC_ACQ_REL);
+    if (peer > 0) {
+        n_handle_close(peer);
+    }
+    if (nocturne_sigint.net_end > 0) {
+        n_handle_close(nocturne_sigint.net_end);
+        nocturne_sigint.net_end = 0;
     }
 }
 #endif  /* __nocturne__ */
@@ -2220,94 +2293,145 @@ void *_PyOS_SigintEvent(void)
 int
 _PyOS_NocturneInterruptible(void)
 {
-    return nocturne_sigint.watcher && _Py_IsMainThread();
+    return nocturne_sigint.watcher_thread > 0 && _Py_IsMainThread();
 }
 
 int
-_PyOS_NocturneWait(int32_t h, uint32_t interest, volatile uint32_t *address,
-                   uint32_t expected, uint64_t deadline)
+_PyOS_NocturneWait(n_handle h, uint64_t interest, const volatile uint64_t *address,
+                   uint64_t expected, uint64_t deadline)
 {
     if (!_PyOS_NocturneInterruptible()) {
-        if (h >= 0) {
-            /* socket の connect はどのスレッドでもこう待つ */
+        if (h > 0) {
             assert(address == NULL);
-            n_events queue;
-            if (n_events_create(&queue) < 0) {
+            n_handle cq = 0;
+            if (_Py_nocturne_cq_create(8, &cq) < 0) {
                 return 1;
             }
-            struct n_notification notification;
-            n_result count = n_events_watch(queue, (n_handle){h}, interest, 1);
-            if (count >= 0) {
-                count = n_events_wait(queue, &notification, 1, deadline);
+            n_result r = n_handle_watch(h, interest, cq, 1);
+            if (r >= 0) {
+                if (_Py_nocturne_handle_ready_now(h, 0, interest) != 0) {
+                    n_handle_close(cq);
+                    return 1;
+                }
+                struct n_completion ev;
+                r = n_cq_wait(cq, &ev, 1, 1, deadline);
             }
-            n_handle_close((n_handle){queue.handle});
-            return count == -N_ERR_TIMEOUT ? 0 : 1;
+            n_handle_close(cq);
+            return r == -N_ERR_TIMEOUT ? 0 : 1;
         }
         if (address == NULL) {
             n_sleep_until(deadline);
             return 0;
         }
-        return n_wait_on_address((size_t)address, expected, deadline) == -N_ERR_TIMEOUT ? 0 : 1;
+        return n_wait_on_address(address, expected, deadline) == -N_ERR_TIMEOUT ? 0 : 1;
     }
-    /* この読みの後の配りは語を変える。前の配りはもう tripped を立てている。 */
-    uint32_t seen = __atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_ACQUIRE);
+
+    uint64_t seen = __atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST);
     if (_Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
         return -1;
     }
-    if (nocturne_sigint.main_queue < 0) {
-        n_events created;
-        if (n_events_create(&created) < 0) {
+
+    /* 番地待ち：main_wait_addr へ登録して即時起床を可能にする */
+    if (address != NULL) {
+        assert(h <= 0);
+        for (;;) {
+            __atomic_store_n(&nocturne_sigint.main_wait_addr, address, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST) != seen ||
+                _Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
+                __atomic_store_n(&nocturne_sigint.main_wait_addr, NULL, __ATOMIC_SEQ_CST);
+                return -1;
+            }
+            uint64_t slice = n_clock_after(50 * N_NS_PER_MS);
+            uint64_t until = deadline < slice ? deadline : slice;
+            n_result r = n_wait_on_address(address, expected, until);
+            __atomic_store_n(&nocturne_sigint.main_wait_addr, NULL, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST) != seen ||
+                _Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
+                return -1;
+            }
+            if (r != -N_ERR_TIMEOUT) {
+                return 1;
+            }
+            if (deadline != N_CLOCK_NEVER && n_clock_monotonic() >= deadline) {
+                return 0;
+            }
+        }
+    }
+
+    /* ハンドル待ち・純スリープ：主スレッドの completion_queue + sigint_event で同時監視 */
+    if (nocturne_sigint.main_cq <= 0) {
+        n_handle created = 0;
+        if (_Py_nocturne_cq_create(16, &created) < 0) {
             return 1;
         }
-        nocturne_sigint.main_queue = created.handle;
+        nocturne_sigint.main_cq = created;
     }
-    n_events queue = {nocturne_sigint.main_queue};
+    n_handle cq = nocturne_sigint.main_cq;
+    (void)n_handle_call(nocturne_sigint.sigint_event, N_EVENT_RESET, NULL, 0);
     int result = 1;
-    if (h >= 0 && n_events_watch(queue, (n_handle){h}, interest, 1) < 0) {
+    if (h > 0 && n_handle_watch(h, interest, cq, 1) < 0) {
         return 1;
     }
-    if (address != NULL && n_events_watch_address(queue, (size_t)address, expected, 2) < 0) {
-        goto done;
-    }
-    if (n_events_watch_address(queue, (size_t)&nocturne_sigint.delivered, seen, 3) < 0) {
+    if (n_handle_watch(nocturne_sigint.sigint_event, N_EVENT_SIGNALED, cq, 3) < 0) {
         result = -1;
         goto done;
     }
-    struct n_notification notifications[3];
-    n_result count = n_events_wait(queue, notifications, 3, deadline);
-    if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_ACQUIRE) != seen) {
+    if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST) != seen ||
+        _Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
+        result = -1;
+        goto done;
+    }
+    if (h > 0 && _Py_nocturne_handle_ready_now(h, 0, interest) != 0) {
+        result = 1;
+        goto done;
+    }
+    struct n_completion ev[4];
+    n_result count = n_cq_wait(cq, ev, 4, 1, deadline);
+    if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST) != seen ||
+        _Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
         result = -1;
     }
     else if (count == -N_ERR_TIMEOUT) {
         result = 0;
     }
 done:
-    n_events_unwatch(queue, 1);
-    n_events_unwatch(queue, 2);
-    n_events_unwatch(queue, 3);
+    if (h > 0) {
+        (void)n_handle_watch(h, 0, cq, 1);
+    }
+    (void)n_handle_watch(nocturne_sigint.sigint_event, 0, cq, 3);
+    /* 残存完了を空にしておく */
+    struct n_completion drain[8];
+    while (n_cq_wait(cq, drain, 8, 1, 0) > 0) {
+    }
     return result;
 }
 
 n_result
-_PyOS_NocturneWaitEvents(n_events queue, struct n_notification *notifications, size_t capacity,
+_PyOS_NocturneWaitEvents(n_handle cq, struct n_completion *completions, uint64_t capacity,
                          uint64_t deadline)
 {
     if (!_PyOS_NocturneInterruptible()) {
-        n_result count = n_events_wait(queue, notifications, capacity, deadline);
+        n_result count = n_cq_wait(cq, completions, capacity, 1, deadline);
         return count == -N_ERR_TIMEOUT ? 0 : count;
     }
-    uint32_t seen = __atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_ACQUIRE);
+    uint64_t seen = __atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST);
     if (_Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
         return -N_ERR_CANCELLED;
     }
-    n_result r = n_events_watch_address(queue, (size_t)&nocturne_sigint.delivered, seen,
-                                        _PY_NOCTURNE_SIGINT_TOKEN);
+    (void)n_handle_call(nocturne_sigint.sigint_event, N_EVENT_RESET, NULL, 0);
+    n_result r = n_handle_watch(nocturne_sigint.sigint_event, N_EVENT_SIGNALED, cq, _PY_NOCTURNE_SIGINT_TOKEN);
     if (r < 0) {
         return r;
     }
-    n_result count = n_events_wait(queue, notifications, capacity, deadline);
-    n_events_unwatch(queue, _PY_NOCTURNE_SIGINT_TOKEN);
-    if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_ACQUIRE) != seen) {
+    if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST) != seen ||
+        _Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
+        (void)n_handle_watch(nocturne_sigint.sigint_event, 0, cq, _PY_NOCTURNE_SIGINT_TOKEN);
+        return -N_ERR_CANCELLED;
+    }
+    n_result count = n_cq_wait(cq, completions, capacity, 1, deadline);
+    (void)n_handle_watch(nocturne_sigint.sigint_event, 0, cq, _PY_NOCTURNE_SIGINT_TOKEN);
+    if (__atomic_load_n(&nocturne_sigint.delivered, __ATOMIC_SEQ_CST) != seen ||
+        _Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
         return -N_ERR_CANCELLED;
     }
     if (count < 0) {
@@ -2315,68 +2439,67 @@ _PyOS_NocturneWaitEvents(n_events queue, struct n_notification *notifications, s
     }
     n_result kept = 0;
     for (n_result i = 0; i < count; i++) {
-        if (notifications[i].token != _PY_NOCTURNE_SIGINT_TOKEN) {
-            notifications[kept++] = notifications[i];
+        if (completions[i].key != _PY_NOCTURNE_SIGINT_TOKEN) {
+            completions[kept++] = completions[i];
         }
     }
     return kept;
 }
 
-/* 網の呼び出しの待ちは、cancel に渡したチャネルの端の相手が閉じると cancelled で終わる（nocturne.core の net）。
-   主のスレッドの端は net_end で、SIGINT の配りが相手の net_peer を閉じる。閉じた相手は閉じたままなので、その後の
-   呼び出しは新しい組を作る。 */
 int
 _PyOS_NocturneNetCancel(n_handle *cancel)
 {
-    cancel->handle = -1;
+    *cancel = 0;
     if (!_PyOS_NocturneInterruptible()) {
         return 0;
     }
-    if (__atomic_load_n(&nocturne_sigint.net_peer, __ATOMIC_ACQUIRE) < 0) {
-        n_channel end, peer;
-        n_result r = n_channel_pair(&peer, &end);
+    if (__atomic_load_n(&nocturne_sigint.net_peer, __ATOMIC_ACQUIRE) <= 0) {
+        n_handle end = 0, peer = 0;
+        n_result r = n_channel_create(_Py_nocturne_job(), &peer, &end);
         if (r < 0) {
             errno = (int)-r;
             return -1;
         }
-        if (nocturne_sigint.net_end >= 0) {
-            n_handle_close((n_handle){nocturne_sigint.net_end});
+        if (nocturne_sigint.net_end > 0) {
+            n_handle_close(nocturne_sigint.net_end);
         }
-        nocturne_sigint.net_end = end.handle;
-        __atomic_store_n(&nocturne_sigint.net_peer, peer.handle, __ATOMIC_RELEASE);
+        nocturne_sigint.net_end = end;
+        __atomic_store_n(&nocturne_sigint.net_peer, peer, __ATOMIC_RELEASE);
     }
-    /* 組を置く前の配りは、閉じる相手が無くても SIGINT を立ててある */
     if (_Py_atomic_load_int(&Handlers[SIGINT].tripped)) {
         errno = EINTR;
         return -1;
     }
-    cancel->handle = nocturne_sigint.net_end;
+    *cancel = nocturne_sigint.net_end;
     return 0;
 }
 
 void
 _PyOS_NocturneInterruptsPause(void)
 {
-    if (!nocturne_sigint.watcher) {
+    if (nocturne_sigint.watcher_thread <= 0) {
         return;
     }
     __atomic_add_fetch(&nocturne_sigint.pausers, 1, __ATOMIC_ACQ_REL);
-    __atomic_add_fetch(&nocturne_sigint.generation, 1, __ATOMIC_ACQ_REL);
-    n_wake_address((size_t)&nocturne_sigint.generation, 0);
-    while (!__atomic_load_n(&nocturne_sigint.parked, __ATOMIC_ACQUIRE)) {
-        n_wait_on_address((size_t)&nocturne_sigint.parked, 0, N_CLOCK_NEVER);
+    if (nocturne_sigint.wake_event > 0) {
+        (void)n_handle_call(nocturne_sigint.wake_event, N_EVENT_SET, NULL, 0);
+    }
+    while (!__atomic_load_n(&nocturne_sigint.parked, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&nocturne_sigint.watcher_done, __ATOMIC_ACQUIRE)) {
+        n_wait_on_address(&nocturne_sigint.parked, 0, N_CLOCK_NEVER);
     }
 }
 
 void
 _PyOS_NocturneInterruptsResume(void)
 {
-    if (!nocturne_sigint.watcher) {
+    if (nocturne_sigint.watcher_thread <= 0) {
         return;
     }
     if (__atomic_sub_fetch(&nocturne_sigint.pausers, 1, __ATOMIC_ACQ_REL) == 0) {
-        __atomic_add_fetch(&nocturne_sigint.generation, 1, __ATOMIC_RELEASE);
-        n_wake_address((size_t)&nocturne_sigint.generation, 0);
+        if (nocturne_sigint.wake_event > 0) {
+            (void)n_handle_call(nocturne_sigint.wake_event, N_EVENT_SET, NULL, 0);
+        }
     }
 }
 #endif  /* __nocturne__ */

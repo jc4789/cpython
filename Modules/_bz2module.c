@@ -45,13 +45,13 @@ find_module_state_by_def(PyTypeObject *type)
    On failure, return -1 */
 static inline Py_ssize_t
 OutputBuffer_InitAndGrow(_BlocksOutputBuffer *buffer, Py_ssize_t max_length,
-                         char **next_out, uint32_t *avail_out)
+                         char **next_out, unsigned int *avail_out)
 {
     Py_ssize_t allocated;
 
     allocated = _BlocksOutputBuffer_InitAndGrow(
                     buffer, max_length, (void**) next_out);
-    *avail_out = (uint32_t) allocated;
+    *avail_out = (unsigned int) allocated;
     return allocated;
 }
 
@@ -59,24 +59,24 @@ OutputBuffer_InitAndGrow(_BlocksOutputBuffer *buffer, Py_ssize_t max_length,
    On failure, return -1 */
 static inline Py_ssize_t
 OutputBuffer_Grow(_BlocksOutputBuffer *buffer,
-                  char **next_out, uint32_t *avail_out)
+                  char **next_out, unsigned int *avail_out)
 {
     Py_ssize_t allocated;
 
     allocated = _BlocksOutputBuffer_Grow(
                     buffer, (void**) next_out, (Py_ssize_t) *avail_out);
-    *avail_out = (uint32_t) allocated;
+    *avail_out = (unsigned int) allocated;
     return allocated;
 }
 
 static inline Py_ssize_t
-OutputBuffer_GetDataSize(_BlocksOutputBuffer *buffer, uint32_t avail_out)
+OutputBuffer_GetDataSize(_BlocksOutputBuffer *buffer, unsigned int avail_out)
 {
     return _BlocksOutputBuffer_GetDataSize(buffer, (Py_ssize_t) avail_out);
 }
 
 static inline PyObject *
-OutputBuffer_Finish(_BlocksOutputBuffer *buffer, uint32_t avail_out)
+OutputBuffer_Finish(_BlocksOutputBuffer *buffer, unsigned int avail_out)
 {
     return _BlocksOutputBuffer_Finish(buffer, (Py_ssize_t) avail_out);
 }

@@ -19,7 +19,7 @@
 
 #include "marshal.h"                 // Py_MARSHAL_VERSION
 #ifdef __nocturne__
-#  include <nocturne/core.h>        // n_document_size()
+#  include "descriptors.h"          // _Py_nocturne_store_info()
 #endif
 
 #ifdef __APPLE__
@@ -1876,13 +1876,16 @@ static Py_off_t
 getfilesize(FILE *fp)
 {
 #ifdef __nocturne__
-    /* Nocturne の流れは Python の記述子でなくハンドルを読む */
-    int handle = n_stream_handle(fp);
-    uint64_t size = 0;
-    if (handle < 0 || n_document_size((n_document){handle}, &size) < 0) {
+    /* Nocturne のストリームは 64 bit ファイルハンドルから N_STORE_QUERY_INFO で大きさを読む */
+    if (fp == stdin || fp == stdout || fp == stderr) {
         return -1;
     }
-    return (Py_off_t)size;
+    n_handle handle = n_stream_handle(fp);
+    struct _Py_nocturne_entry entry;
+    if (handle <= 0 || _Py_nocturne_store_info(handle, &entry) < 0) {
+        return -1;
+    }
+    return (Py_off_t)entry.size;
 #else
     struct _Py_stat_struct st;
     if (_Py_fstat_noraise(fileno(fp), &st) != 0)

@@ -21,7 +21,7 @@
 #endif
 
 #ifdef __nocturne__
-#  include <nocturne/core.h>           // n_program_path()
+#  include "descriptors.h"             // _Py_nocturne_program_path()
 #endif
 
 #ifdef HAVE_DLFCN_H
@@ -828,13 +828,11 @@ progname_to_dict(PyObject *dict, const char *key)
 #ifdef MS_WINDOWS
     return winmodule_to_dict(dict, key, NULL);
 #elif defined(__nocturne__)
-    /* 系が起動したプログラムの完全なパス */
-    char path[4096];
-    n_result length = n_program_path(path, sizeof(path) - 1);
-    if (length < 0 || (size_t)length > sizeof(path) - 1) {
+    /* 起動した python.NOS の完全パス */
+    char path[_PY_PATH_MAX];
+    if (_Py_nocturne_program_path(path) < 0) {
         return 0;
     }
-    path[length] = '\0';
     return decode_to_dict(dict, key, path);
 #elif defined(__APPLE__)
     char *path;

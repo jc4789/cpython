@@ -20,7 +20,7 @@ sep = '\\'
 pathsep = ';'
 altsep = '/'
 # システムのプログラムのフォルダー。shutil.which は、シェルと同じくアプリのフォルダーも探す。
-defpath = 'C:\\Nocturne\\System'
+defpath = 'C:\\Nocturne\\Programs\\Commands'
 
 import os
 import sys

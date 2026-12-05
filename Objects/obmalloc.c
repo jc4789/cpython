@@ -649,12 +649,12 @@ _PyMem_ArenaAlloc(void *Py_UNUSED(ctx), size_t size)
     return VirtualAlloc(NULL, size,
                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 #elif defined(__nocturne__) && defined(WITH_PYMALLOC)
-    // read_write の予約は全体を commit する
-    n_result address = n_memory_reserve(size, 0, N_MEMORY_ACCESS_READ_WRITE, 0);
-    if (address < 0) {
+    // N_MEMORY_READ | N_MEMORY_WRITE の予約は全体を commit する
+    void *ptr = NULL;
+    if (n_memory_reserve(0, size, 0, 0, N_MEMORY_READ | N_MEMORY_WRITE, 0, &ptr) < 0) {
         return NULL;
     }
-    return (void *)(size_t)address;
+    return ptr;
 #elif defined(ARENAS_USE_MMAP)
     void *ptr;
 #  ifdef PYMALLOC_USE_HUGEPAGES
@@ -714,7 +714,7 @@ _PyMem_ArenaFree(void *Py_UNUSED(ctx), void *ptr,
     if (ptr == NULL) {
         return;
     }
-    if (n_memory_release((size_t)ptr, size) < 0) {
+    if (n_memory_release(0, ptr, size) < 0) {
         _Py_FatalErrorFormat(__func__, "n_memory_release(%p, %zu) failed", ptr, size);
     }
 #elif defined(ARENAS_USE_MMAP)

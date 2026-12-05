@@ -540,6 +540,7 @@ _PyTime_ObjectToTimeval(PyObject *obj, time_t *sec, long *usec,
 PyTime_t
 _PyTime_FromSeconds(int seconds)
 {
+#if SIZEOF_INT <= 4
     /* ensure that integer overflow cannot happen, int type should have 32
        bits, whereas PyTime_t type has at least 64 bits (SEC_TO_NS takes 30
        bits). */
@@ -551,6 +552,16 @@ _PyTime_FromSeconds(int seconds)
            || (t < 0 && t >= PyTime_MIN / SEC_TO_NS));
     t *= SEC_TO_NS;
     return t;
+#else
+    PyTime_t t = (PyTime_t)seconds;
+    if (t > PyTime_MAX / SEC_TO_NS) {
+        return PyTime_MAX;
+    }
+    if (t < PyTime_MIN / SEC_TO_NS) {
+        return PyTime_MIN;
+    }
+    return t * SEC_TO_NS;
+#endif
 }
 
 

@@ -1,21 +1,12 @@
-/* Nocturne の拡張モジュール（ports/cpython/README.md、Nocturne の docs/records/nos-20261127/sekkei.md の 2.8 と 2.10）。
-
-   拡張モジュールは .NLIB のライブラリーで、中核のライブラリーの実装の読み込み（n_image_load）で読む。読み込む側が
-   名指す契約は、拡張モジュールが提供するプロバイダー _Py_NOCTURNE_EXTENSION_PROVIDER の major と minor
-   （Nocturne/pyconfig.h）で、モジュールの関数（PyModExport_<名>、PyInit_<名>）はそのプロバイダーのエクスポートから
-   引く。拡張モジュールが使う C の API は、python.NOS が提供するプロバイダー _Py_NOCTURNE_API_PROVIDER の
-   major PY_MINOR_VERSION で、カーネルが読み込みの時に結ぶ。だから別の 3.x の版でビルドした拡張モジュールは、結べない
-   まま読み込みが失敗する。拡張モジュールの要求はプロセスの表で結ぶ。読み込んだイメージはプロセスの終わりまで
-   外れない。 */
+/* Nocturne の拡張モジュール（真の .NLIB 動的リンク：core/image.h の n_library_load / n_image_symbol）。
+   拡張モジュールは .NLIB として読み込まれ、プロセスの終わりまで保持される。 */
 
 #include "Python.h"
 #include "pycore_importdl.h"
+#include "descriptors.h"
 
-#include <nos.h>
-#include <nocturne/core.h>
-
-/* python.NOS が提供する C の API（見え方が default の定義の全部。エクスポートの一覧は ports/cpython/build.py が作る）。 */
-NOS_PROVIDE(_Py_NOCTURNE_API_PROVIDER, PY_MINOR_VERSION, 0, 0);
+#include <nocturne/core/image.h>
+#include <nocturne/core/store.h>
 
 const char *_PyImport_DynLoadFiletab[] = {
     "." _Py_NOCTURNE_SOABI ".NLIB",
@@ -23,8 +14,6 @@ const char *_PyImport_DynLoadFiletab[] = {
     NULL,
 };
 
-/* 書式から作る文（PyUnicode_FromFormat の書式は ASCII だけなので、UTF-8 の文は C の書式で作る）。パスのバイトが
-   UTF-8 でなければ surrogateescape で持つ。 */
 static PyObject *
 message(const char *format, ...)
 {
@@ -36,27 +25,33 @@ message(const char *format, ...)
     return PyUnicode_DecodeUTF8(text, (Py_ssize_t)strlen(text), "surrogateescape");
 }
 
-/* 結果コードの文（out text は NUL を書かないので、ここで終える）。 */
-static const char *
-result_text(n_result r, char *text, size_t capacity)
-{
-    n_result n = n_result_text(r, text, capacity - 1);
-    text[n < 0 ? 0 : (size_t)n < capacity - 1 ? (size_t)n : capacity - 1] = '\0';
-    return text;
-}
-
-/* 読み込みの失敗の文：結び付けの失敗なら中核のライブラリーの文（n_locale_link_failure）、ほかは結果の文。 */
 static PyObject *
-link_failure_text(const char *pathname, n_result r)
+link_failure_text(const char *pathname, n_result r, const struct n_frame *frame, uint64_t bytes)
 {
-    char why[640];
-    struct n_link_failure f = {.bytes = sizeof f};
-    if (n_image_failure(&f) < 0) {
-        return message("%s を読み込めない：%s", pathname, result_text(r, why, sizeof why));
+    char why[512];
+    if (frame != NULL && bytes >= sizeof(struct n_frame) &&
+        n_frame_fits(frame, bytes) && n_frame_is(frame, N_LINK_FAILURE_SCHEMA) &&
+        frame->payload_bytes >= sizeof(struct n_link_failure)) {
+        const struct n_link_failure *f = n_frame_payload(frame);
+        n_text lib = n_frame_slice_fits(frame, f->library, 1) ? n_frame_text(frame, f->library) : (n_text){0};
+        n_text sym = n_frame_slice_fits(frame, f->symbol, 1) ? n_frame_text(frame, f->symbol) : (n_text){0};
+        const char *reason_str = "動的リンクに失敗しました";
+        switch (f->reason) {
+        case N_LINK_LIBRARY: reason_str = "依存ライブラリーが見つかりません"; break;
+        case N_LINK_SYMBOL: reason_str = "必要なシンボルが見つかりません"; break;
+        case N_LINK_SHAPE: reason_str = "シンボルの形が一致しません"; break;
+        case N_LINK_AMBIGUOUS: reason_str = "シンボルが複数一致します"; break;
+        case N_LINK_CYCLE: reason_str = "ライブラリー依存が循環しています"; break;
+        case N_LINK_KIND: reason_str = "イメージ形式が不正です"; break;
+        case N_LINK_RUNTIME: reason_str = "core.NLIB の結び付けに失敗しました"; break;
+        default: break;
+        }
+        return message("%s を読み込めない：%s（library=%.*s symbol=%.*s）",
+                       pathname, reason_str,
+                       (int)lib.byte_len, lib.utf8_ptr ? (const char *)lib.utf8_ptr : "",
+                       (int)sym.byte_len, sym.utf8_ptr ? (const char *)sym.utf8_ptr : "");
     }
-    n_result n = n_locale_link_failure(&f, why, sizeof why - 1);
-    why[n < 0 ? 0 : (size_t)n < sizeof why - 1 ? (size_t)n : sizeof why - 1] = '\0';
-    return message("%s を読み込めない：%s", pathname, why);
+    return message("%s を読み込めない：%s", pathname, _Py_result_text(r, why, sizeof why));
 }
 
 static int
@@ -80,36 +75,29 @@ dl_funcptr
 _PyImport_FindSharedFuncptr(const char *prefix, const char *shortname, const char *pathname, FILE *fp)
 {
     (void)fp;
-    n_document document;
-    n_result r = n_document_open(pathname, strlen(pathname), N_DOCUMENT_ACCESS_READ, &document);
+    n_handle file = 0;
+    n_result r = _Py_nocturne_store_open(pathname, N_STORE_ACCESS_READ | N_STORE_ACCESS_LOAD, &file);
     if (r < 0) {
         char why[256];
-        set_import_error(message("%s を開けない：%s", pathname, result_text(r, why, sizeof why)),
+        set_import_error(message("%s を開けない：%s", pathname, _Py_result_text(r, why, sizeof why)),
                          shortname, pathname);
         return NULL;
     }
-    static const char provider[] = _Py_NOCTURNE_EXTENSION_PROVIDER;
-    struct n_image image = {.bytes = sizeof image};
+    alignas(8) uint8_t failure_buf[1024];
+    memset(failure_buf, 0, sizeof failure_buf);
+    const struct n_image *image = NULL;
     Py_BEGIN_ALLOW_THREADS
-    /* 同じ文書をもう一度読み込めば（PyModExport の次に PyInit を引く時）、同じイメージが返る。表 -1 はプロセスの表 */
-    r = n_image_load(document, (n_handle){-1}, provider, sizeof provider - 1, _Py_NOCTURNE_EXTENSION_MAJOR,
-                     _Py_NOCTURNE_EXTENSION_MINOR, &image);
+    r = n_library_load(0, file, (struct n_frame *)failure_buf, sizeof failure_buf, &image);
     Py_END_ALLOW_THREADS
-    n_handle_close((n_handle){document.handle});
-    if (r < 0) {
-        if (r == -N_ERR_WRONG_GENERATION) {
-            set_import_error(message("%s は拡張モジュールの契約 %s %d.%d を提供しない", pathname,
-                                                  _Py_NOCTURNE_EXTENSION_PROVIDER, _Py_NOCTURNE_EXTENSION_MAJOR,
-                                                  _Py_NOCTURNE_EXTENSION_MINOR),
-                             shortname, pathname);
-        }
-        else {
-            set_import_error(link_failure_text(pathname, r), shortname, pathname);
-        }
+    n_handle_close(file);
+    if (r < 0 || image == NULL) {
+        set_import_error(link_failure_text(pathname, r, (const struct n_frame *)failure_buf, sizeof failure_buf),
+                         shortname, pathname);
         return NULL;
     }
     char funcname[258];
     PyOS_snprintf(funcname, sizeof(funcname), "%.20s_%.200s", prefix, shortname);
-    n_result address = n_image_symbol(image.base, provider, sizeof provider - 1, funcname, strlen(funcname));
-    return address < 0 ? NULL : (dl_funcptr)(size_t)address;
+    void *address = NULL;
+    r = n_image_symbol(image, (n_text){(const uint8_t *)funcname, strlen(funcname)}, NULL, 0, &address);
+    return (r < 0 || address == NULL) ? NULL : (dl_funcptr)address;
 }

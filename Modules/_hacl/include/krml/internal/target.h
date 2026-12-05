@@ -11,6 +11,9 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __nocturne__
+#  include "nocturne_defs.h"
+#endif
 
 typedef float float32_t;
 typedef double float64_t;

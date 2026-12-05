@@ -40,6 +40,9 @@
 #  include <stdio.h>              // FILE*
 #  include <stdlib.h>             // getenv()
 #endif
+#ifdef __nocturne__
+#  include "nocturne_defs.h"
+#endif
 #if !defined(Py_LIMITED_API) || Py_LIMITED_API+0 < 0x030d0000
 #  include <ctype.h>              // tolower()
 #  ifdef HAVE_UNISTD_H

@@ -1,23 +1,86 @@
-/* Nocturne のスレッド（docs/nocturne-native-abi.md §5）：中核の契約の n_thread_create・n_thread_join・
-   n_thread_detach と、ISO C の tss（threads.h）。錠は PyMutex（Python/lock.c）、眠りは Python/parking_lot.c の
-   _PySemaphore で、どちらも番地の待ち（n_wait_on_address）に乗る。 */
+/* Nocturne のスレッド（docs/nocturne-native-abi.md §5）：core.NLIB の n_thread_create・
+   N_THREAD_QUERY_INFO・N_THREAD_QUERY_STACK・64 bit 番地の待ち（n_wait_on_address）と
+   ISO C23 の tss（threads.h）。 */
 
 #include "pycore_interp.h"        // _PyInterpreterState.threads.stacksize
 #include "pycore_time.h"          // _PyTime_AsMicroseconds()
+#include "descriptors.h"
 
-#include <nocturne/core/thread.h>
+#include <nocturne/core/process.h>
+#include <nocturne/core/queue.h>
+#include <nocturne/core/time.h>
+#include <stdlib.h>
 #include <threads.h>
 
-/* 新しいスレッドの stack の既定：主スレッドの stack と同じ大きさ（PyThread__init_thread がカーネルに聞く）。
-   頁は初めて触れたときに入るので、大きくても使った分だけ。 */
 static size_t nocturne_default_stack;
+
+struct nocturne_thread_box {
+    void (*func)(void *);
+    void *arg;
+    _Alignas(8) uint64_t done;
+    _Alignas(8) uint64_t refs;
+    n_handle handle;
+};
+
+static thread_local struct nocturne_thread_box *_py_nocturne_tbox = NULL;
+static thread_local uint64_t _py_nocturne_tid = 0;
+
+static void
+nocturne_box_put(struct nocturne_thread_box *box)
+{
+    if (__atomic_sub_fetch(&box->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (box->handle > 0) {
+            n_handle_close(box->handle);
+        }
+        free(box);
+    }
+}
+
+static uint64_t
+nocturne_query_thread_number(n_handle th)
+{
+    if (th <= 0) {
+        return 0;
+    }
+    struct n_frame *f = NULL;
+    if (_Py_nocturne_handle_query(th, N_TEXT(N_THREAD_QUERY_INFO), sizeof(struct n_thread_info), &f) < 0) {
+        return 0;
+    }
+    uint64_t number = 0;
+    if (n_frame_is(f, N_THREAD_INFO_SCHEMA)) {
+        const struct n_thread_info *info = n_frame_payload(f);
+        number = info->number;
+    }
+    n_free(f);
+    return number;
+}
+
+static void
+nocturne_thread_trampoline(void *context, n_handle self)
+{
+    struct nocturne_thread_box *box = (struct nocturne_thread_box *)context;
+    _py_nocturne_tbox = box;
+    _py_nocturne_tid = nocturne_query_thread_number(self);
+    box->func(box->arg);
+    _py_nocturne_tbox = NULL;
+    __atomic_store_n(&box->done, 1, __ATOMIC_RELEASE);
+    n_wake_address(&box->done, UINT64_MAX);
+    nocturne_box_put(box);
+}
 
 static void
 PyThread__init_thread(void)
 {
-    size_t low = 0, high = 0;
-    if (n_thread_stack_bounds(&low, &high) == 0 && high > low) {
-        nocturne_default_stack = (size_t)(high - low);
+    struct n_frame *f = NULL;
+    if (_Py_nocturne_handle_query(n_thread_self(), N_TEXT(N_THREAD_QUERY_STACK),
+                                  sizeof(struct n_thread_stack), &f) >= 0) {
+        if (n_frame_is(f, N_THREAD_STACK_SCHEMA)) {
+            const struct n_thread_stack *st = n_frame_payload(f);
+            if (st->bytes > 0) {
+                nocturne_default_stack = (size_t)st->bytes;
+            }
+        }
+        n_free(f);
     }
 }
 
@@ -30,12 +93,25 @@ PyThread_start_joinable_thread(void (*func)(void *), void *arg,
     }
     PyThreadState *tstate = _PyThreadState_GET();
     size_t stacksize = tstate ? tstate->interp->threads.stacksize : 0;
-    n_result tid = n_thread_create(func, arg, stacksize ? stacksize : nocturne_default_stack);
-    if (tid < 0) {
+    struct nocturne_thread_box *box = calloc(1, sizeof *box);
+    if (box == NULL) {
         return -1;
     }
-    *ident = (PyThread_ident_t)tid;
-    *handle = (PyThread_handle_t)tid;
+    box->func = func;
+    box->arg = arg;
+    box->done = 0;
+    box->refs = 2;
+    n_handle th = 0;
+    n_result r = n_thread_create(_Py_nocturne_job(), nocturne_thread_trampoline, box,
+                                 stacksize ? stacksize : nocturne_default_stack, &th);
+    if (r < 0) {
+        free(box);
+        return -1;
+    }
+    box->handle = th;
+    uint64_t tid = nocturne_query_thread_number(th);
+    *ident = (PyThread_ident_t)(tid ? tid : (uint64_t)th);
+    *handle = (PyThread_handle_t)(uintptr_t)box;
     return 0;
 }
 
@@ -56,23 +132,40 @@ PyThread_start_new_thread(void (*func)(void *), void *arg)
 int
 PyThread_join_thread(PyThread_handle_t handle)
 {
-    return n_thread_join((uint32_t)handle) < 0;
+    struct nocturne_thread_box *box = (struct nocturne_thread_box *)(uintptr_t)handle;
+    if (box == NULL) {
+        return -1;
+    }
+    while (__atomic_load_n(&box->done, __ATOMIC_ACQUIRE) == 0) {
+        n_wait_on_address(&box->done, 0, N_CLOCK_NEVER);
+    }
+    nocturne_box_put(box);
+    return 0;
 }
 
 int
 PyThread_detach_thread(PyThread_handle_t handle)
 {
-    return n_thread_detach((uint32_t)handle) < 0;
+    struct nocturne_thread_box *box = (struct nocturne_thread_box *)(uintptr_t)handle;
+    if (box == NULL) {
+        return -1;
+    }
+    nocturne_box_put(box);
+    return 0;
 }
 
-/* スレッドの識別子はカーネルのもので、システムの中で一つ。 */
 PyThread_ident_t
 PyThread_get_thread_ident_ex(void)
 {
     if (!initialized) {
         PyThread_init_thread();
     }
-    return (PyThread_ident_t)n_thread_id();
+    if (_py_nocturne_tid == 0) {
+        n_handle self = n_thread_self();
+        uint64_t tid = nocturne_query_thread_number(self);
+        _py_nocturne_tid = tid ? tid : (uint64_t)self;
+    }
+    return (PyThread_ident_t)_py_nocturne_tid;
 }
 
 unsigned long
@@ -84,10 +177,7 @@ PyThread_get_thread_ident(void)
 unsigned long
 PyThread_get_thread_native_id(void)
 {
-    if (!initialized) {
-        PyThread_init_thread();
-    }
-    return (unsigned long)n_thread_id();
+    return (unsigned long)PyThread_get_thread_ident_ex();
 }
 
 void _Py_NO_RETURN
@@ -95,6 +185,13 @@ PyThread_exit_thread(void)
 {
     if (!initialized) {
         exit(0);
+    }
+    struct nocturne_thread_box *box = _py_nocturne_tbox;
+    if (box != NULL) {
+        _py_nocturne_tbox = NULL;
+        __atomic_store_n(&box->done, 1, __ATOMIC_RELEASE);
+        n_wake_address(&box->done, UINT64_MAX);
+        nocturne_box_put(box);
     }
     n_thread_exit();
 }
@@ -107,7 +204,7 @@ PyThread_hang_thread(void)
     }
 }
 
-/* stack の大きさ：0 は既定。下限はカーネルの既定（256 KiB）より小さくしない。 */
+/* stack の大きさ：0 は既定。下限は 256 KiB。 */
 #define THREAD_MIN_STACKSIZE (256 * 1024)
 
 static int
@@ -123,7 +220,7 @@ _pythread_nocturne_set_stacksize(size_t size)
 #define THREAD_SET_STACKSIZE(x) _pythread_nocturne_set_stacksize(x)
 
 
-/* 古い TLS の API（PEP 539 で非推奨）：ISO C の tss の番号をそのまま鍵にする。 */
+/* 古い TLS の API（PEP 539 で非推奨）：ISO C23 の tss をそのまま鍵にする。 */
 
 int
 PyThread_create_key(void)

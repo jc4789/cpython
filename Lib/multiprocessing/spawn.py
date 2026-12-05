@@ -116,9 +116,10 @@ def spawn_main(pipe_handle, parent_pid=None, tracker_fd=None, parent_handle=None
         parent_sentinel = source_process
     elif sys.platform == 'nocturne':
         import _nocturne as nocturne
-        # pipe_handle and parent_handle are the child's own handles, put in
-        # its table by the launch (popen_spawn_nocturne): the channel its
-        # launcher writes to, and the launcher's app, which reports its end.
+        # pipe_handle and parent_handle are 0-based indices into the inherited
+        # handles carried in the startup frame; resolve them to kernel handles.
+        pipe_handle = nocturne._inherited_handle(pipe_handle)
+        parent_handle = nocturne._inherited_handle(parent_handle)
         fd = nocturne._fd_adopt(pipe_handle, True, False)
         parent_sentinel = parent_handle
     else:

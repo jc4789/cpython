@@ -132,7 +132,7 @@ typedef struct {
     bio_object *incoming, *outgoing;
     PyObject *identity_in_use;    /* server：net_stream が使う身元の capsule */
     net_stream *ns;               /* shutdown の後は NULL */
-    int32_t handle;               /* socket の流れ：今の呼び出しの TCP のハンドル */
+    n_handle handle;              /* socket の流れ：今の呼び出しの TCP のハンドル（0 は無し） */
     bool server_side, handshake_done, verified, no_anchors;
     PyObject *server_hostname;    /* str か None */
     mtx_t lock;                   /* net_stream の呼出しを一つずつに（GIL を放してから取る） */
@@ -869,8 +869,9 @@ read_document(PyObject *path)
 static const char *
 certificates_folder(char buf[_PY_PATH_MAX])
 {
-    n_result n = n_certificates_folder(buf, _PY_PATH_MAX - 1);
-    buf[n < 0 || n > _PY_PATH_MAX - 1 ? 0 : n] = '\0';
+    if (_Py_nocturne_certificates_folder(buf) < 0) {
+        buf[0] = '\0';
+    }
     return buf;
 }
 
@@ -883,7 +884,7 @@ folder_certificates(PyObject *list, const char *name)
         PyErr_SetFromErrnoWithFilename(PyExc_OSError, name);
         return -1;
     }
-    struct n_entry *entries;
+    struct _Py_nocturne_entry *entries;
     n_result count = _Py_folder_list(folder, &entries);
     if (count < 0) {
         errno = (int)-count;
@@ -893,18 +894,16 @@ folder_certificates(PyObject *list, const char *name)
     Py_ssize_t added = 0;
     for (n_result i = 0; i < count; i++) {
         char path[_PY_PATH_MAX];
-        if (entries[i].kind == N_KIND_FOLDER) {
+        if (!entries[i].is_file) {
             continue;
         }
-        n_result joined = n_path_join(folder, strlen(folder), entries[i].name, strnlen(entries[i].name, sizeof entries[i].name),
-                                      path, sizeof path - 1);
-        if (joined < 0 || (size_t)joined > sizeof path - 1) {
+        int joined = snprintf(path, sizeof path, "%s\\%s", folder, entries[i].name);
+        if (joined < 0 || (size_t)joined >= sizeof path) {
             continue;
         }
-        path[joined] = '\0';
-        PyObject *name = PyUnicode_DecodeFSDefault(path);
-        PyObject *data = name == NULL ? NULL : read_document(name);
-        Py_XDECREF(name);
+        PyObject *entry_name = PyUnicode_DecodeFSDefault(path);
+        PyObject *data = entry_name == NULL ? NULL : read_document(entry_name);
+        Py_XDECREF(entry_name);
         if (data == NULL) {
             PyErr_Clear();
             continue;
@@ -1124,15 +1123,13 @@ static PyType_Spec bio_spec = {
 static n_result
 socket_receive(void *arg, void *buf, size_t len, uint64_t deadline)
 {
-    return n_tcp_receive_until((n_tcp){((socket_object *)arg)->handle}, (uint8_t *)buf, len, deadline, NULL, 0);
+    return _Py_nocturne_tcp_recv_until(((socket_object *)arg)->handle, buf, len, deadline);
 }
 
 static n_result
 socket_send(void *arg, const void *buf, size_t len, uint64_t deadline)
 {
-    n_tcp tcp = {((socket_object *)arg)->handle};
-    return deadline ? n_tcp_send_until(tcp, (const uint8_t *)buf, len, 0, deadline, NULL, 0)
-                    : n_tcp_send(tcp, (const uint8_t *)buf, len, 0);
+    return _Py_nocturne_tcp_send_until(((socket_object *)arg)->handle, buf, len, deadline);
 }
 
 /* MemoryBIO の流れは GIL を持ったまま net_stream を呼ぶので、BIO はほかのスレッドと取り合わない。 */
@@ -1238,7 +1235,7 @@ raise_stream(socket_object *self, int err)
     else if (ns_peer_truncated(self->ns)) {
         raise_ssl(state->eof_error, SSL_ERROR_EOF, "UNEXPECTED_EOF_WHILE_READING", "EOF occurred in violation of protocol");
     }
-    else if (err == EPROTO || err == EINVAL || err == 0) {
+    else if (err == N_ERR_CORRUPT || err == EPROTO || err == EINVAL || err == 0) {
         raise_ssl(state->error, SSL_ERROR_SSL, NULL, text[0] ? text : "TLS error");
     }
     else {
@@ -1287,8 +1284,8 @@ op_begin(socket_object *self, struct op *op)
         raise_ssl(state->error, SSL_ERROR_SSL, NULL, "Underlying socket has been closed.");
         goto fail;
     }
-    int32_t h = _Py_fd_handle(fd);
-    if (h < 0) {
+    n_handle h = _Py_fd_handle(fd);
+    if (h == 0) {
         PyErr_SetFromErrno(PyExc_OSError);
         goto fail;
     }
@@ -1336,7 +1333,7 @@ op_wait(socket_object *self, struct op *op, bool want_write, const char *what)
         }
         return -1;
     }
-    unsigned interest = (want_write ? N_EVENT_SENDABLE : N_EVENT_RECEIVABLE) | N_EVENT_CLOSED;
+    uint64_t interest = (want_write ? N_SOCKET_SENDABLE : N_SOCKET_RECEIVABLE) | N_EVENT_CLOSED;
     for (;;) {
         int woke;
         Py_BEGIN_ALLOW_THREADS
@@ -2077,7 +2074,7 @@ socket_new(context_object *c, PyObject *sock, bio_object *incoming, bio_object *
     self->ctx = (context_object *)Py_NewRef((PyObject *)c);
     self->server_side = server_side;
     self->server_hostname = Py_NewRef(hostname);
-    self->handle = -1;
+    self->handle = 0;
     if (sock != NULL && (self->sock_ref = PyWeakref_NewRef(sock, NULL)) == NULL) {
         goto fail;
     }
@@ -2738,7 +2735,7 @@ ssl_rand_bytes(PyObject *module, PyObject *arg)
     if (out == NULL) {
         return NULL;
     }
-    n_result r = n ? n_random(PyBytes_AS_STRING(out), (size_t)n) : 0;
+    n_result r = n ? n_random((uint8_t *)PyBytes_AS_STRING(out), (uint64_t)n) : 0;
     if (r < 0) {
         Py_DECREF(out);
         raise_ssl(get_state(module)->error, SSL_ERROR_SSL, NULL, "the system entropy source failed");
