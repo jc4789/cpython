@@ -25,7 +25,19 @@
 #       define HAVE_DECLSPEC_DLL
 #endif
 
-#if defined(_WIN32) || defined(__CYGWIN__)
+#if defined(__nocturne__)
+    /* Nocturne：Python の核は python.NLIB で、Python の API はそのエクスポート（Nocturne の docs/nos.md の 3.5）。
+       核の外（python.NOS、拡張モジュールの .NLIB）は、python.NLIB から取り込む。拡張モジュールの入口は、その
+       .NLIB のエクスポート。 */
+    #define Py_EXPORTED_SYMBOL __attribute__((nocturne_export))
+    #define Py_IMPORTED_SYMBOL __attribute__((nocturne_import("python")))
+    #define Py_LOCAL_SYMBOL
+    #define _PyINIT_EXPORTED_SYMBOL __attribute__((nocturne_export))
+    #if !defined(_PyEXPORTS_CORE) || defined(_PyEXPORTS_CORE_MODULE)
+        #define PyAPI_FUNC(RTYPE) Py_IMPORTED_SYMBOL RTYPE
+        #define PyAPI_DATA(RTYPE) extern Py_IMPORTED_SYMBOL RTYPE
+    #endif
+#elif defined(_WIN32) || defined(__CYGWIN__)
     #if defined(Py_ENABLE_SHARED)
         #define Py_IMPORTED_SYMBOL __declspec(dllimport)
         #define Py_EXPORTED_SYMBOL __declspec(dllexport)

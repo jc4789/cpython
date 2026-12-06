@@ -12,6 +12,7 @@
 #endif
 
 #include <nocturne/core.h>
+#include "pynocturne.h"
 #include "pycore_fileutils.h"     // struct _Py_stat_struct
 
 /* os.open と io.FileIO がファイルを開く旗（os.O_*）。 */
@@ -72,8 +73,6 @@ struct _py_start_frame {
 };
 
 /* ---- 起動・終了・環境・プロセス文脈 ---- */
-extern void _Py_nocturne_bootstrap(const struct n_startup_frame *sf, int *out_argc, char ***out_argv);
-extern void _Py_nocturne_shutdown(int status);
 extern n_handle _Py_nocturne_job(void);
 extern n_handle _Py_nocturne_ctrl(void);
 extern n_handle _Py_nocturne_volume(void);

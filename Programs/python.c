@@ -3,8 +3,7 @@
 #include "Python.h"
 
 #ifdef __nocturne__
-#include "descriptors.h"
-#include <nocturne/core/process.h>
+#include "pynocturne.h"
 
 int64_t
 n_process_entry(const struct n_startup_frame *sf)
