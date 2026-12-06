@@ -630,6 +630,36 @@ nocturne_mkdir(PyObject *module, PyObject *args, PyObject *kwargs)
 }
 
 static PyObject *
+nocturne_make_node(PyObject *module, PyObject *args, PyObject *kwargs)
+{
+    static char *keywords[] = {"path", "node_type", "exist_ok", NULL};
+    path_arg path = PATH_ARG(false, false);
+    const char *node_type = NULL;
+    int exist_ok = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&s|p:make_node", keywords,
+                                     path_converter, &path, &node_type, &exist_ok)) {
+        return NULL;
+    }
+    PyObject *result = NULL;
+    char full[_PY_PATH_MAX];
+    if (path_complete(&path, full) == 0) {
+        n_result r;
+        uint64_t open_flags = N_STORE_OPEN_CREATE | (exist_ok ? 0 : N_STORE_OPEN_NEW);
+        Py_BEGIN_ALLOW_THREADS
+        n_handle h = 0;
+        r = _Py_nocturne_store_create(full, N_STORE_ACCESS_READ | N_STORE_ACCESS_WRITE,
+                                      open_flags, node_type, &h);
+        if (r >= 0 && h > 0) {
+            n_handle_close(h);
+        }
+        Py_END_ALLOW_THREADS
+        result = r < 0 ? raise_result(r, path.object) : Py_NewRef(Py_None);
+    }
+    path_clear(&path);
+    return result;
+}
+
+static PyObject *
 remove_entry(PyObject *args, PyObject *kwargs, const char *format, bool expect_file)
 {
     static char *keywords[] = {"path", "dir_fd", NULL};
@@ -2644,6 +2674,7 @@ static PyMethodDef nocturne_methods[] = {
     {"_find_program", nocturne__find_program, METH_O, "_find_program(name, /)\n--\n\nFind program path."},
     {"_user_folder", nocturne__user_folder, METH_NOARGS, "_user_folder()\n--\n\nReturn user folder."},
     {"_temp_folder", nocturne__temp_folder, METH_NOARGS, "_temp_folder()\n--\n\nReturn temporary folder."},
+    {"make_node", KEYWORDS(nocturne_make_node), "make_node(path, node_type, exist_ok=False)\n--\n\nCreate a typed Nocturne store node."},
     {NULL, NULL}
 };
 
