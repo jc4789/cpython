@@ -1610,6 +1610,7 @@ relay_deliver(n_handle dst, int dst_kind, const struct n_frame *f, uint64_t fbyt
     if (dst_kind == _PY_FD_FILE) {
         if (n_frame_is(f, N_COMMAND_TEXT_SCHEMA) && f->payload_bytes >= sizeof(struct n_command_text)) {
             const struct n_command_text *t = n_frame_payload(f);
+            if (n_frame_slice_fits(f, t->text, 1)) {
                 n_text s = n_frame_text(f, t->text);
                 if (s.byte_len > 0) (void)cmd_store_append(dst, s.utf8_ptr, s.byte_len);
                 if ((t->flags & N_COMMAND_TEXT_NO_NEWLINE) == 0) {
@@ -1620,6 +1621,7 @@ relay_deliver(n_handle dst, int dst_kind, const struct n_frame *f, uint64_t fbyt
         }
         else if (n_frame_is(f, N_COMMAND_ERROR_SCHEMA) && f->payload_bytes >= sizeof(struct n_command_error)) {
             const struct n_command_error *e = n_frame_payload(f);
+            if (n_frame_slice_fits(f, e->message, 1)) {
                 n_text s = n_frame_text(f, e->message);
                 if (s.byte_len > 0) (void)cmd_store_append(dst, s.utf8_ptr, s.byte_len);
                 if (s.byte_len == 0 || s.utf8_ptr[s.byte_len - 1] != '\n') {
@@ -1880,6 +1882,7 @@ launch_app(const char *program, const char **arguments, uint32_t argument_count,
         extra += align8(strlen(pass_argv[i]));
     }
     if (is_python_child && environment_count > 0) {
+        extra += align8((uint64_t)environment_count * sizeof(struct n_frame_slice));
         for (uint32_t i = 0; i < environment_count; i++) {
             extra += align8(strlen(environment_strings[i]));
         }
@@ -1913,6 +1916,7 @@ launch_app(const char *program, const char **arguments, uint32_t argument_count,
             }
         }
         if (environment_count > 0) {
+            struct n_frame_slice *es =
                 n_frame_build_room(&b, (uint64_t)environment_count * sizeof *es, environment_count, &s->env);
             for (uint32_t i = 0; i < environment_count; i++) {
                 es[i] = n_frame_build_text(&b, ntext_cstr(environment_strings[i]));

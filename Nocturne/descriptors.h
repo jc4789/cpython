@@ -59,12 +59,15 @@ struct _Py_nocturne_entry {
 static constexpr struct n_schema _PY_START_SCHEMA = {0x91c4e703b25a681full, 0x4d802e19fa37c6b2ull};
 struct _py_start_frame {
     uint64_t flags;
+    struct n_frame_slice args;      /* struct n_command_arg の並び */
     uint64_t cwd;                   /* 1 始まり添付番号（0 は無し） */
+    struct n_frame_slice cwd_path;  /* UTF-8 表示パス */
     uint64_t out;                   /* 出力チャンネル（1 始まり、0 は無し） */
     uint64_t err;                   /* エラー出力チャンネル（1 始まり、0 は out と共有） */
     uint64_t in;                    /* 入力チャンネル（1 始まり、0 は無し） */
     uint64_t ctrl;                  /* 制御チャンネル（1 始まり、0 は無し） */
     uint64_t volume;                /* ボリューム根（1 始まり、0 は無し） */
+    struct n_frame_slice env;       /* struct n_frame_slice（UTF-8 "K=V"）の並び */
     uint64_t given_offset;          /* sf->handles 内の引き継ぎハンドル開始添字（0 始まり） */
     uint64_t given_count;           /* 引き継ぎハンドル数 */
 };
