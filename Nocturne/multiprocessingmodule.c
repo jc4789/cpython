@@ -19,7 +19,6 @@ enum { RECURSIVE_MUTEX, SEMAPHORE };
 
 static constexpr struct n_schema _PY_MP_MSG_SCHEMA = {0x4a7e19c38d502b61ull, 0xf20b7c4e61a938d5ull};
 struct mp_msg_payload {
-    struct n_frame_slice data;
 };
 
 typedef struct {
@@ -725,7 +724,6 @@ mp_channel_receive(PyObject *module, PyObject *args)
         uint64_t bytes_len = 0;
         if (n_frame_is(frame, _PY_MP_MSG_SCHEMA) && frame->payload_bytes >= sizeof(struct mp_msg_payload)) {
             const struct mp_msg_payload *p = n_frame_payload(frame);
-            if (n_frame_slice_fits(frame, p->data, 1)) {
                 n_text t = n_frame_text(frame, p->data);
                 bytes_ptr = t.utf8_ptr;
                 bytes_len = t.byte_len;
@@ -733,7 +731,6 @@ mp_channel_receive(PyObject *module, PyObject *args)
         }
         else if (n_frame_is(frame, N_COMMAND_TEXT_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_text)) {
             const struct n_command_text *t = n_frame_payload(frame);
-            if (n_frame_slice_fits(frame, t->text, 1)) {
                 n_text s = n_frame_text(frame, t->text);
                 bytes_ptr = s.utf8_ptr;
                 bytes_len = s.byte_len;

@@ -33,8 +33,6 @@ link_failure_text(const char *pathname, n_result r, const struct n_frame *frame,
         n_frame_fits(frame, bytes) && n_frame_is(frame, N_LINK_FAILURE_SCHEMA) &&
         frame->payload_bytes >= sizeof(struct n_link_failure)) {
         const struct n_link_failure *f = n_frame_payload(frame);
-        n_text lib = n_frame_slice_fits(frame, f->library, 1) ? n_frame_text(frame, f->library) : (n_text){0};
-        n_text sym = n_frame_slice_fits(frame, f->symbol, 1) ? n_frame_text(frame, f->symbol) : (n_text){0};
         const char *reason_str = "動的リンクに失敗しました";
         switch (f->reason) {
         case N_LINK_LIBRARY: reason_str = "依存ライブラリーが見つかりません"; break;

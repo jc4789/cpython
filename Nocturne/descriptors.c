@@ -352,7 +352,6 @@ bootstrap_from_py_start(const struct n_startup_frame *sf)
     proc_ctx.ctx.in = cmd_attached(sf, s->in);
     proc_ctx.ctx.ctrl = cmd_attached(sf, s->ctrl);
     proc_ctx.ctx.volume = cmd_attached(sf, s->volume);
-    if (n_frame_slice_fits(f, s->cwd_path, 1)) {
         n_text cp = n_frame_text(f, s->cwd_path);
         proc_ctx.ctx.cwd_str = dup_cstr((const char *)cp.utf8_ptr, cp.byte_len);
     }
@@ -377,8 +376,6 @@ bootstrap_from_py_start(const struct n_startup_frame *sf)
             for (uint64_t i = 0; i < s->args.count; i++) {
                 struct cmd_arg *a = &proc_ctx.ctx.args[i];
                 a->kind = raw[i].kind;
-                if (n_frame_slice_fits(f, raw[i].name, 1)) a->name = n_frame_text(f, raw[i].name);
-                if (n_frame_slice_fits(f, raw[i].text, 1)) a->text = n_frame_text(f, raw[i].text);
                 a->number = raw[i].number;
                 a->handle = cmd_attached(sf, raw[i].handle);
                 a->flags = raw[i].flags;
@@ -387,13 +384,11 @@ bootstrap_from_py_start(const struct n_startup_frame *sf)
         }
     }
 
-    const struct n_frame_slice *env_slices = n_frame_array(f, s->env, sizeof *env_slices);
     if (env_slices != NULL && s->env.count > 0) {
         proc_ctx.initial_env = calloc(s->env.count, sizeof *proc_ctx.initial_env);
         if (proc_ctx.initial_env != NULL) {
             size_t n = 0;
             for (uint64_t i = 0; i < s->env.count; i++) {
-                if (n_frame_slice_fits(f, env_slices[i], 1)) {
                     n_text kv = n_frame_text(f, env_slices[i]);
                     char *copy = dup_cstr((const char *)kv.utf8_ptr, kv.byte_len);
                     if (copy != NULL) {
@@ -822,7 +817,6 @@ try_program_stem(const char *stem, char out[_PY_PATH_MAX])
                                         const char *chosen = items[j].name;
                                         char img_name[256] = {0};
                                         if (im >= 0 && vals != NULL && vals[im].kind == N_DECLARATION_TEXT &&
-                                            n_frame_slice_fits(df, vals[im].text, 1)) {
                                             n_text t = n_frame_text(df, vals[im].text);
                                             if (t.byte_len > 0 && t.byte_len < sizeof img_name) {
                                                 memcpy(img_name, t.utf8_ptr, t.byte_len);
@@ -1669,7 +1663,6 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
     *out_len = 0;
     if (n_frame_is(frame, N_COMMAND_TEXT_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_text)) {
         const struct n_command_text *t = n_frame_payload(frame);
-        if (!n_frame_slice_fits(frame, t->text, 1)) {
             return true;
         }
         n_text s = n_frame_text(frame, t->text);
@@ -1690,7 +1683,6 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
     }
     if (n_frame_is(frame, N_COMMAND_ERROR_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_error)) {
         const struct n_command_error *e = n_frame_payload(frame);
-        if (!n_frame_slice_fits(frame, e->message, 1)) {
             return true;
         }
         n_text s = n_frame_text(frame, e->message);
@@ -1708,7 +1700,6 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
     }
     if (n_frame_is(frame, N_COMMAND_INPUT_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_input)) {
         const struct n_command_input *in = n_frame_payload(frame);
-        if (!n_frame_slice_fits(frame, in->line, 1)) {
             return true;
         }
         n_text s = n_frame_text(frame, in->line);
@@ -1736,7 +1727,6 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
                 for (uint64_t c = 0; c < ncols; c++) {
                     if (c > 0) cmd_buf_append_char(&cb, '\t');
                     uint64_t idx = r * ncols + c;
-                    if (idx < tbl->cells.count && n_frame_slice_fits(frame, cells[idx].text, 1)) {
                         n_text ct = n_frame_text(frame, cells[idx].text);
                         cmd_buf_append(&cb, ct.utf8_ptr, ct.byte_len);
                     }
