@@ -9,6 +9,7 @@
 #ifdef __nocturne__
 #  include "pycore_signal.h"      // _PyOS_NocturneWait()
 #  include <nocturne/core.h>      // n_wake_address()
+#  include <stdatomic.h>
 #endif
 #include "pycore_time.h"          // _PyTime_Add()
 
@@ -158,10 +159,9 @@ _PySemaphore_Wait(_PySemaphore *sema, PyTime_t timeout)
     // 主スレッドの待ちは SIGINT で止まる（_PyOS_NocturneWait）。
     uint64_t deadline = timeout < 0 ? N_CLOCK_NEVER : n_clock_after((uint64_t)timeout);
     for (;;) {
-        uint64_t count = __atomic_load_n(&sema->count, __ATOMIC_ACQUIRE);
+        uint64_t count = atomic_load_explicit(&sema->count, memory_order_acquire);
         if (count > 0) {
-            if (__atomic_compare_exchange_n(&sema->count, &count, count - 1, 0,
-                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            if (atomic_compare_exchange_strong_explicit(&sema->count, &count, count - 1, memory_order_acquire, memory_order_relaxed)) {
                 res = Py_PARK_OK;
                 break;
             }
@@ -268,7 +268,7 @@ _PySemaphore_Wakeup(_PySemaphore *sema)
             GetLastError(), sema->platform_sem);
     }
 #elif defined(__nocturne__)
-    __atomic_add_fetch(&sema->count, 1, __ATOMIC_RELEASE);
+    atomic_fetch_add_explicit(&sema->count, 1, memory_order_release);
     n_wake_address(&sema->count, 1);
 #elif defined(_Py_USE_SEMAPHORES)
     int err = sem_post(&sema->platform_sem);

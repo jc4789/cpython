@@ -1175,7 +1175,7 @@ open_file_make(n_handle handle, int kind)
 static void
 open_file_put(struct open_file *f)
 {
-    if (__atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) != 0) {
+    if (atomic_fetch_sub_explicit(&f->refs, 1, memory_order_acq_rel) != 1) {
         return;
     }
     if (f->handle > 0) {
@@ -1293,7 +1293,7 @@ fd_get(int fd)
         f = table.files[fd];
     }
     if (f != NULL) {
-        __atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
+        atomic_fetch_add_explicit(&f->refs, 1, memory_order_relaxed);
     }
     PyMutex_Unlock(&table.lock);
     if (f == NULL) {
@@ -1412,7 +1412,7 @@ _Py_fd_handle(int fd)
     if (f == NULL) {
         return 0;
     }
-    n_handle h = __atomic_load_n(&f->handle, __ATOMIC_ACQUIRE);
+    n_handle h = atomic_load_explicit(&f->handle, memory_order_acquire);
     open_file_put(f);
     if (h <= 0) {
         errno = ENOTCONN;
@@ -1456,8 +1456,7 @@ _Py_fd_attach(int fd, n_handle handle)
         return -1;
     }
     n_handle none = 0;
-    bool attached = __atomic_compare_exchange_n(&f->handle, &none, handle, false,
-                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    bool attached = atomic_compare_exchange_strong_explicit(&f->handle, &none, handle, memory_order_acq_rel, memory_order_acquire);
     open_file_put(f);
     if (!attached) {
         errno = EISCONN;
@@ -1474,8 +1473,7 @@ _Py_fd_detach(int fd, n_handle handle)
         return -1;
     }
     n_handle expected = handle;
-    bool detached = __atomic_compare_exchange_n(&f->handle, &expected, 0, false,
-                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    bool detached = atomic_compare_exchange_strong_explicit(&f->handle, &expected, 0, memory_order_acq_rel, memory_order_acquire);
     open_file_put(f);
     if (!detached) {
         errno = EISCONN;
@@ -1496,7 +1494,7 @@ _Py_fd_poll(int fd, n_handle *handle, int *kind_out)
     if (kind_out != NULL) {
         *kind_out = f->kind;
     }
-    n_handle h = __atomic_load_n(&f->handle, __ATOMIC_ACQUIRE);
+    n_handle h = atomic_load_explicit(&f->handle, memory_order_acquire);
     if (f->kind == _PY_FD_FILE) {
         ready = _PY_POLL_READ | _PY_POLL_WRITE;
     }
@@ -1622,7 +1620,7 @@ wait_socket_event(n_handle h, uint64_t interest)
 static Py_ssize_t
 read_socket(struct open_file *f, char *buf, size_t count)
 {
-    n_handle h = __atomic_load_n(&f->handle, __ATOMIC_ACQUIRE);
+    n_handle h = atomic_load_explicit(&f->handle, memory_order_acquire);
     if (h <= 0) {
         errno = ENOTCONN;
         return -1;
@@ -1910,7 +1908,7 @@ write_file(struct open_file *f, const char *buf, size_t count)
 static Py_ssize_t
 write_socket(struct open_file *f, const char *buf, size_t count)
 {
-    n_handle h = __atomic_load_n(&f->handle, __ATOMIC_ACQUIRE);
+    n_handle h = atomic_load_explicit(&f->handle, memory_order_acquire);
     if (h <= 0) {
         errno = ENOTCONN;
         return -1;

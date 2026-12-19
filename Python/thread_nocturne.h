@@ -3,6 +3,7 @@
    ISO C23 の tss（threads.h）。 */
 
 #include "pycore_interp.h"        // _PyInterpreterState.threads.stacksize
+#include <stdatomic.h>
 #include "pycore_time.h"          // _PyTime_AsMicroseconds()
 #include "descriptors.h"
 
@@ -28,7 +29,7 @@ static thread_local uint64_t _py_nocturne_tid = 0;
 static void
 nocturne_box_put(struct nocturne_thread_box *box)
 {
-    if (__atomic_sub_fetch(&box->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+    if (atomic_fetch_sub_explicit(&box->refs, 1, memory_order_acq_rel) == 1) {
         if (box->handle > 0) {
             n_handle_close(box->handle);
         }
@@ -63,7 +64,7 @@ nocturne_thread_trampoline(void *context, n_handle self)
     _py_nocturne_tid = nocturne_query_thread_number(self);
     box->func(box->arg);
     _py_nocturne_tbox = NULL;
-    __atomic_store_n(&box->done, 1, __ATOMIC_RELEASE);
+    atomic_store_explicit(&box->done, 1, memory_order_release);
     n_wake_address(&box->done, UINT64_MAX);
     nocturne_box_put(box);
 }
@@ -136,7 +137,7 @@ PyThread_join_thread(PyThread_handle_t handle)
     if (box == NULL) {
         return -1;
     }
-    while (__atomic_load_n(&box->done, __ATOMIC_ACQUIRE) == 0) {
+    while (atomic_load_explicit(&box->done, memory_order_acquire) == 0) {
         n_wait_on_address(&box->done, 0, N_CLOCK_NEVER);
     }
     nocturne_box_put(box);
@@ -189,7 +190,7 @@ PyThread_exit_thread(void)
     struct nocturne_thread_box *box = _py_nocturne_tbox;
     if (box != NULL) {
         _py_nocturne_tbox = NULL;
-        __atomic_store_n(&box->done, 1, __ATOMIC_RELEASE);
+        atomic_store_explicit(&box->done, 1, memory_order_release);
         n_wake_address(&box->done, UINT64_MAX);
         nocturne_box_put(box);
     }

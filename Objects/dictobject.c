@@ -642,7 +642,33 @@ estimate_log2_keysize(Py_ssize_t n)
  * See https://github.com/python/cpython/pull/127568#discussion_r1868070614
  * for the rationale of using dk_log2_index_bytes=3 instead of 0.
  */
-static PyDictKeysObject empty_keys_struct = {
+/* C cannot initialize the flexible array member dk_indices, so the empty keys
+ * object is a union of PyDictKeysObject and a struct with the same members and
+ * 8 index bytes: the members before dk_indices are a common initial sequence,
+ * and dk_indices is read as char. */
+struct empty_keys {
+    Py_ssize_t dk_refcnt;
+    uint8_t dk_log2_size;
+    uint8_t dk_log2_index_bytes;
+    uint8_t dk_kind;
+#ifdef Py_GIL_DISABLED
+    PyMutex dk_mutex;
+#endif
+    uint32_t dk_version;
+    Py_ssize_t dk_usable;
+    Py_ssize_t dk_nentries;
+    int8_t dk_indices[8];
+};
+static_assert(offsetof(struct empty_keys, dk_version) == offsetof(PyDictKeysObject, dk_version) &&
+              offsetof(struct empty_keys, dk_usable) == offsetof(PyDictKeysObject, dk_usable) &&
+              offsetof(struct empty_keys, dk_nentries) == offsetof(PyDictKeysObject, dk_nentries) &&
+              offsetof(struct empty_keys, dk_indices) == offsetof(PyDictKeysObject, dk_indices),
+              "struct empty_keys has the members of PyDictKeysObject");
+
+static union {
+    PyDictKeysObject keys;
+    struct empty_keys with_indices;
+} empty_keys_struct = { .with_indices = {
         _Py_DICT_IMMORTAL_INITIAL_REFCNT, /* dk_refcnt */
         0, /* dk_log2_size */
         3, /* dk_log2_index_bytes */
@@ -655,9 +681,9 @@ static PyDictKeysObject empty_keys_struct = {
         0, /* dk_nentries */
         {DKIX_EMPTY, DKIX_EMPTY, DKIX_EMPTY, DKIX_EMPTY,
          DKIX_EMPTY, DKIX_EMPTY, DKIX_EMPTY, DKIX_EMPTY}, /* dk_indices */
-};
+} };
 
-#define Py_EMPTY_KEYS &empty_keys_struct
+#define Py_EMPTY_KEYS (&empty_keys_struct.keys)
 
 /* Uncomment to check the dict content in _PyDict_CheckConsistency() */
 // #define DEBUG_PYDICT

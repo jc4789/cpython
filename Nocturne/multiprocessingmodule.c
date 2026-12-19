@@ -4,6 +4,7 @@
    - channel_send / channel_receive：NFrame（_PY_MP_MSG_SCHEMA）+ 添付ハンドルで一括送受信。
    - wait：completion_queue（N_TYPE_COMPLETION_QUEUE）+ watch 直後の現在状態確認。 */
 #include "Python.h"
+#include <stdatomic.h>
 #include "pycore_signal.h"        // _PyOS_NocturneWait(), _PyOS_NocturneWaitEvents()
 #include "pycore_time.h"          // _PyTime_FromSecondsObject()
 #include "descriptors.h"
@@ -94,9 +95,9 @@ typedef struct {
 static bool
 semaphore_take(struct semaphore_page *page)
 {
-    uint64_t v = __atomic_load_n(&page->value, __ATOMIC_SEQ_CST);
+    uint64_t v = atomic_load_explicit(&page->value, memory_order_seq_cst);
     while (v > 0) {
-        if (__atomic_compare_exchange_n(&page->value, &v, v - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        if (atomic_compare_exchange_strong_explicit(&page->value, &v, v - 1, memory_order_seq_cst, memory_order_seq_cst)) {
             return true;
         }
     }
@@ -106,8 +107,8 @@ semaphore_take(struct semaphore_page *page)
 static void
 semaphore_pass_on(struct semaphore_page *page)
 {
-    if (__atomic_load_n(&page->value, __ATOMIC_SEQ_CST) > 0 &&
-        __atomic_load_n(&page->waiters, __ATOMIC_SEQ_CST) > 0) {
+    if (atomic_load_explicit(&page->value, memory_order_seq_cst) > 0 &&
+        atomic_load_explicit(&page->waiters, memory_order_seq_cst) > 0) {
         n_wake_address(&page->value, 1);
     }
 }
@@ -116,16 +117,16 @@ static int
 semaphore_wait(struct semaphore_page *page, uint64_t deadline)
 {
     for (;;) {
-        __atomic_add_fetch(&page->waiters, 1, __ATOMIC_SEQ_CST);
+        atomic_fetch_add_explicit(&page->waiters, 1, memory_order_seq_cst);
         if (semaphore_take(page)) {
-            __atomic_sub_fetch(&page->waiters, 1, __ATOMIC_SEQ_CST);
+            atomic_fetch_sub_explicit(&page->waiters, 1, memory_order_seq_cst);
             return 1;
         }
         int woke;
         Py_BEGIN_ALLOW_THREADS
         woke = _PyOS_NocturneWait(0, 0, &page->value, 0, deadline);
         Py_END_ALLOW_THREADS
-        __atomic_sub_fetch(&page->waiters, 1, __ATOMIC_SEQ_CST);
+        atomic_fetch_sub_explicit(&page->waiters, 1, memory_order_seq_cst);
         if (woke < 0) {
             semaphore_pass_on(page);
             if (PyErr_CheckSignals() < 0) {
@@ -191,14 +192,14 @@ semlock_release(PyObject *op, PyObject *Py_UNUSED(ignored))
         }
     }
     struct semaphore_page *page = self->page;
-    uint64_t v = __atomic_load_n(&page->value, __ATOMIC_SEQ_CST);
+    uint64_t v = atomic_load_explicit(&page->value, memory_order_seq_cst);
     do {
         if (v >= (uint64_t)self->maxvalue) {
             PyErr_SetString(PyExc_ValueError, "semaphore or lock released too many times");
             return NULL;
         }
-    } while (!__atomic_compare_exchange_n(&page->value, &v, v + 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-    if (__atomic_load_n(&page->waiters, __ATOMIC_SEQ_CST) > 0) {
+    } while (!atomic_compare_exchange_strong_explicit(&page->value, &v, v + 1, memory_order_seq_cst, memory_order_seq_cst));
+    if (atomic_load_explicit(&page->waiters, memory_order_seq_cst) > 0) {
         n_wake_address(&page->value, 1);
     }
     --self->count;
@@ -238,13 +239,13 @@ semlock_is_mine(PyObject *op, PyObject *Py_UNUSED(ignored))
 static PyObject *
 semlock_get_value(PyObject *op, PyObject *Py_UNUSED(ignored))
 {
-    return PyLong_FromUnsignedLongLong(__atomic_load_n(&((SemLockObject *)op)->page->value, __ATOMIC_SEQ_CST));
+    return PyLong_FromUnsignedLongLong(atomic_load_explicit(&((SemLockObject *)op)->page->value, memory_order_seq_cst));
 }
 
 static PyObject *
 semlock_is_zero(PyObject *op, PyObject *Py_UNUSED(ignored))
 {
-    return PyBool_FromLong(__atomic_load_n(&((SemLockObject *)op)->page->value, __ATOMIC_SEQ_CST) == 0);
+    return PyBool_FromLong(atomic_load_explicit(&((SemLockObject *)op)->page->value, memory_order_seq_cst) == 0);
 }
 
 static PyObject *
@@ -315,7 +316,7 @@ semlock_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         n_handle_close(section);
         return NULL;
     }
-    __atomic_store_n(&((SemLockObject *)self)->page->value, (uint64_t)value, __ATOMIC_SEQ_CST);
+    atomic_store_explicit(&((SemLockObject *)self)->page->value, (uint64_t)value, memory_order_seq_cst);
     return self;
 }
 

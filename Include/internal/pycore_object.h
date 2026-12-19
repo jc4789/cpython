@@ -123,8 +123,8 @@ PyAPI_FUNC(void) _Py_NO_RETURN _Py_FatalRefcountErrorFunc(
 PyAPI_DATA(Py_ssize_t) _Py_RefTotal;
 
 extern void _Py_AddRefTotal(PyThreadState *, Py_ssize_t);
-extern PyAPI_FUNC(void) _Py_IncRefTotal(PyThreadState *);
-extern PyAPI_FUNC(void) _Py_DecRefTotal(PyThreadState *);
+PyAPI_FUNC(void) _Py_IncRefTotal(PyThreadState *);
+PyAPI_FUNC(void) _Py_DecRefTotal(PyThreadState *);
 
 #  define _Py_DEC_REFTOTAL(interp) \
     interp->object_state.reftotal--
@@ -664,7 +664,7 @@ _PyObject_SetMaybeWeakref(PyObject *op)
     }
 }
 
-extern PyAPI_FUNC(int) _PyObject_ResurrectEndSlow(PyObject *op);
+PyAPI_FUNC(int) _PyObject_ResurrectEndSlow(PyObject *op);
 #endif
 
 // Temporarily resurrects an object during deallocation. The refcount is set

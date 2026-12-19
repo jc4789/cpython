@@ -30,8 +30,10 @@
 #include <nocturne/net.h>
 
 #include <errno.h>
+#include <stdbit.h>
 #include <stdbool.h>
 #include <string.h>
+#include <tsuki/bytes.h>
 
 #define N_NET_IP_TEXT_MAX 64
 
@@ -2429,6 +2431,9 @@ socket_dup(PyObject *module, PyObject *object)
     return PyLong_FromLong(copy);
 }
 
+/* 網の並び（上の byte が先）とこの機械の並びの間で写す。往きと還りは同じ写し。 */
+#define NET_ORDER(x) (__STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_BIG__ ? (x) : tsuki_byte_swap(x))
+
 static PyObject *
 socket_ntohs(PyObject *module, PyObject *object)
 {
@@ -2440,7 +2445,7 @@ socket_ntohs(PyObject *module, PyObject *object)
         PyErr_SetString(PyExc_OverflowError, "ntohs: Python int too large to convert to C 16-bit unsigned integer");
         return NULL;
     }
-    return PyLong_FromUnsignedLong(__builtin_bswap16((uint16_t)x));
+    return PyLong_FromUnsignedLong(NET_ORDER((uint16_t)x));
 }
 
 static PyObject *
@@ -2454,7 +2459,7 @@ socket_ntohl(PyObject *module, PyObject *object)
         PyErr_SetString(PyExc_OverflowError, "int larger than 32 bits");
         return NULL;
     }
-    return PyLong_FromUnsignedLong(__builtin_bswap32((uint32_t)x));
+    return PyLong_FromUnsignedLong(NET_ORDER((uint32_t)x));
 }
 
 /* inet_aton の形：a、a.b（b は 24 bit）、a.b.c（c は 16 bit）、a.b.c.d。数はそれぞれ 10 進、8 進（0...）、16 進
@@ -2541,7 +2546,7 @@ socket_inet_aton(PyObject *module, PyObject *args)
         PyErr_SetString(PyExc_OSError, "illegal IP address string passed to inet_aton");
         return NULL;
     }
-    uint32_t network = __builtin_bswap32(ip);
+    uint32_t network = NET_ORDER(ip);
     return PyBytes_FromStringAndSize((const char *)&network, 4);
 }
 

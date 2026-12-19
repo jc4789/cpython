@@ -129,13 +129,15 @@ typedef double float64_t;
 #ifndef KRML_PRE_ALIGN
 #  ifdef _MSC_VER
 #    define KRML_PRE_ALIGN(X) __declspec(align(X))
+#  elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#    define KRML_PRE_ALIGN(X) _Alignas(X)
 #  else
 #    define KRML_PRE_ALIGN(X)
 #  endif
 #endif
 
 #ifndef KRML_POST_ALIGN
-#  ifdef _MSC_VER
+#  if defined(_MSC_VER) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
 #    define KRML_POST_ALIGN(X)
 #  else
 #    define KRML_POST_ALIGN(X) __attribute__((aligned(X)))

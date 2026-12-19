@@ -69,10 +69,10 @@ struct _qsbr_thread_state {
     struct _qsbr_thread_state *freelist_next;
 };
 
-// Padding to avoid false sharing
+// Padding to avoid false sharing: each entry fills whole 64-byte lines
+// (qsbr.c aligns the array to 64 bytes).
 struct _qsbr_pad {
-    struct _qsbr_thread_state qsbr;
-    char __padding[64 - sizeof(struct _qsbr_thread_state)];
+    _Py_ALIGNED_DEF(64, struct _qsbr_thread_state) qsbr;
 };
 
 // Per-interpreter state

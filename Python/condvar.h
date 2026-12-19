@@ -311,6 +311,8 @@ PyCOND_BROADCAST(PyCOND_T *cv)
 #endif /* _PY_EMULATED_WIN_CV */
 
 #elif defined(__nocturne__)
+#include <stdatomic.h>
+
 /*
  * Nocturne：64 bit 番地の待ち（docs/nocturne-native-abi.md §6）。錠は三つの状態を持つ：0 は開き、1 は閉じ、
  * 2 は待つ者のいる閉じ。待つ者がいなければ、開きは呼び出しをしない。条件の待ちは、その番号が錠の下で読んだ
@@ -337,16 +339,15 @@ Py_LOCAL_INLINE(int)
 PyMUTEX_LOCK(PyMUTEX_T *mut)
 {
     uint64_t state = 0;
-    if (__atomic_compare_exchange_n(&mut->state, &state, 1, 0,
-                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (atomic_compare_exchange_strong_explicit(&mut->state, &state, 1, memory_order_acquire, memory_order_relaxed)) {
         return 0;
     }
     if (state != 2) {
-        state = __atomic_exchange_n(&mut->state, 2, __ATOMIC_ACQUIRE);
+        state = atomic_exchange_explicit(&mut->state, 2, memory_order_acquire);
     }
     while (state != 0) {
         n_wait_on_address(&mut->state, 2, N_CLOCK_NEVER);
-        state = __atomic_exchange_n(&mut->state, 2, __ATOMIC_ACQUIRE);
+        state = atomic_exchange_explicit(&mut->state, 2, memory_order_acquire);
     }
     return 0;
 }
@@ -354,7 +355,7 @@ PyMUTEX_LOCK(PyMUTEX_T *mut)
 Py_LOCAL_INLINE(int)
 PyMUTEX_UNLOCK(PyMUTEX_T *mut)
 {
-    if (__atomic_exchange_n(&mut->state, 0, __ATOMIC_RELEASE) == 2) {
+    if (atomic_exchange_explicit(&mut->state, 0, memory_order_release) == 2) {
         n_wake_address(&mut->state, 1);
     }
     return 0;
@@ -376,7 +377,7 @@ PyCOND_FINI(PyCOND_T *cond)
 Py_LOCAL_INLINE(int)
 PyCOND_SIGNAL(PyCOND_T *cond)
 {
-    __atomic_add_fetch(&cond->sequence, 1, __ATOMIC_RELEASE);
+    atomic_fetch_add_explicit(&cond->sequence, 1, memory_order_release);
     n_wake_address(&cond->sequence, 1);
     return 0;
 }
@@ -384,7 +385,7 @@ PyCOND_SIGNAL(PyCOND_T *cond)
 Py_LOCAL_INLINE(int)
 PyCOND_BROADCAST(PyCOND_T *cond)
 {
-    __atomic_add_fetch(&cond->sequence, 1, __ATOMIC_RELEASE);
+    atomic_fetch_add_explicit(&cond->sequence, 1, memory_order_release);
     n_wake_address(&cond->sequence, UINT64_MAX);
     return 0;
 }
@@ -393,7 +394,7 @@ PyCOND_BROADCAST(PyCOND_T *cond)
 Py_LOCAL_INLINE(int)
 _PyCOND_WAIT_UNTIL(PyCOND_T *cond, PyMUTEX_T *mut, uint64_t deadline)
 {
-    uint64_t sequence = __atomic_load_n(&cond->sequence, __ATOMIC_ACQUIRE);
+    uint64_t sequence = atomic_load_explicit(&cond->sequence, memory_order_acquire);
     PyMUTEX_UNLOCK(mut);
     n_result r = n_wait_on_address(&cond->sequence, sequence, deadline);
     PyMUTEX_LOCK(mut);

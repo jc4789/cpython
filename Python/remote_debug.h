@@ -121,9 +121,9 @@ _Py_RemoteDebug_IsFatalReadError(void)
         if (!_Py_RemoteDebug_IsFatalReadError()) { \
             PyThreadState *tstate = _PyThreadState_GET(); \
             if (!_PyErr_Occurred(tstate)) { \
-                _PyErr_Format(tstate, exception, format, ##__VA_ARGS__); \
+                _PyErr_Format(tstate, exception, format __VA_OPT__(,) __VA_ARGS__); \
             } else { \
-                _PyErr_FormatFromCause(exception, format, ##__VA_ARGS__); \
+                _PyErr_FormatFromCause(exception, format __VA_OPT__(,) __VA_ARGS__); \
             } \
         } \
     } while (0)
@@ -132,14 +132,14 @@ _Py_RemoteDebug_IsFatalReadError(void)
     do { \
         errno = (err); \
         PyErr_SetFromErrno(PyExc_OSError); \
-        _set_debug_exception_cause(PyExc_OSError, format, ##__VA_ARGS__); \
+        _set_debug_exception_cause(PyExc_OSError, format __VA_OPT__(,) __VA_ARGS__); \
     } while (0)
 
 #define _set_debug_oserror_from_errno_with_filename(err, filename, format, ...) \
     do { \
         errno = (err); \
         PyErr_SetFromErrnoWithFilename(PyExc_OSError, filename); \
-        _set_debug_exception_cause(PyExc_OSError, format, ##__VA_ARGS__); \
+        _set_debug_exception_cause(PyExc_OSError, format __VA_OPT__(,) __VA_ARGS__); \
     } while (0)
 
 static inline size_t

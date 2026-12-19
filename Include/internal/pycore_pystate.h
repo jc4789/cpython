@@ -11,6 +11,9 @@ extern "C" {
 #include "pycore_pythonrun.h"     // _PyOS_STACK_MARGIN_SHIFT
 #include "pycore_typedefs.h"      // _PyRuntimeState
 #include "pycore_tstate.h"
+#if defined(__tsuki__)
+#  include <tsuki/frame.h>        // tsuki_stack_address
+#endif
 
 
 // Values for PyThreadState.state. A thread must be in the "attached" state
@@ -186,8 +189,8 @@ extern void _PyEval_StartTheWorldAll(_PyRuntimeState *runtime);
 // Perform a stop-the-world pause for threads in the specified interpreter.
 //
 // NOTE: This is a no-op outside of Py_GIL_DISABLED builds.
-extern PyAPI_FUNC(void) _PyEval_StopTheWorld(PyInterpreterState *interp);
-extern PyAPI_FUNC(void) _PyEval_StartTheWorld(PyInterpreterState *interp);
+PyAPI_FUNC(void) _PyEval_StopTheWorld(PyInterpreterState *interp);
+PyAPI_FUNC(void) _PyEval_StartTheWorld(PyInterpreterState *interp);
 
 
 static inline void
@@ -341,6 +344,8 @@ _Py_get_machine_stack_pointer(void) {
     result = __getReg(31);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     result = (uintptr_t)_AddressOfReturnAddress();
+#elif defined(__tsuki__)
+    result = (uintptr_t)tsuki_stack_address();
 #elif defined(__aarch64__)
     __asm__ ("mov %0, sp" : "=r" (result));
 #elif defined(__x86_64__)

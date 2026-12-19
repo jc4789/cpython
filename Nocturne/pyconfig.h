@@ -9,7 +9,7 @@
 #define Py_PYCONFIG_H
 
 #ifndef __nocturne__
-#  error "Nocturne/pyconfig.h は Nocturne の clang（x86_64-unknown-nocturne）で組む"
+#  error "Nocturne/pyconfig.h は tsuki（x86_64-unknown-nocturne）で組む"
 #endif
 
 /* sys.platform */
@@ -37,12 +37,8 @@
 #define ALIGNOF_MAX_ALIGN_T 16
 #define HAVE_LONG_DOUBLE 1
 #define DOUBLE_IS_LITTLE_ENDIAN_IEEE754 1
-#define HAVE_GCC_ASM_FOR_X64 1
-#define HAVE_BUILTIN_ATOMIC 1
 #define HAVE_STD_ATOMIC 1
 #define _Py_STACK_GROWS_DOWN 1
-#define HAVE_COMPUTED_GOTOS 1
-#define USE_COMPUTED_GOTOS 1
 /* 下限 x86-64-v3（AVX2 まで、AVX-512 zmm 不使用） */
 #define _Py_HACL_CAN_COMPILE_VEC128 1
 #define _Py_HACL_CAN_COMPILE_VEC256 1

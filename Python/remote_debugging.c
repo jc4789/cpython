@@ -1,4 +1,3 @@
-#define _GNU_SOURCE
 #include "pyconfig.h"
 
 #include "Python.h"

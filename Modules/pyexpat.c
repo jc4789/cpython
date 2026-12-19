@@ -1468,7 +1468,7 @@ static struct PyMethodDef xmlparse_methods[] = {
 
 typedef struct {
     int map[256];
-    char name[0];
+    char name[];
 } pyexpat_encoding_info;
 
 static pyexpat_encoding_info *

@@ -249,7 +249,7 @@ static PyStructSequence_Desc terminal_size_desc = {
 static int
 stat_set_time(PyObject *v, int index, int64_t seconds, int nanoseconds)
 {
-    __int128 total = (__int128)seconds * 1000000000 + nanoseconds;
+    _BitInt(128) total = (_BitInt(128))seconds * 1000000000 + nanoseconds;
     PyObject *integer = PyLong_FromLongLong(seconds);
     PyObject *real = PyFloat_FromDouble((double)seconds + nanoseconds * 1e-9);
     PyObject *ns = PyLong_FromNativeBytes(&total, sizeof total, -1);

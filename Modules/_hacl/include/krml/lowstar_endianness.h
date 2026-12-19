@@ -95,6 +95,42 @@
 #  define be64toh(x) __builtin_bswap64(x)
 #  define le64toh(x) (x)
 
+/* ... C23：並びは <stdbit.h> が言う。入れ替えはずらしで書く（コンパイラーが一つの命令にする） */
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#  include <stdbit.h>
+
+static inline uint32_t krml_byte_swap32(uint32_t x) {
+  return ((x >> 24) & 0x000000FFU) | ((x >> 8) & 0x0000FF00U) |
+         ((x << 8) & 0x00FF0000U) | ((x << 24) & 0xFF000000U);
+}
+
+static inline uint64_t krml_byte_swap64(uint64_t x) {
+  return ((uint64_t)krml_byte_swap32((uint32_t)x) << 32) |
+         krml_byte_swap32((uint32_t)(x >> 32));
+}
+
+#  if __STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_LITTLE__
+#    define htole32(x) (x)
+#    define le32toh(x) (x)
+#    define htobe32(x) (krml_byte_swap32((uint32_t)(x)))
+#    define be32toh(x) (krml_byte_swap32((uint32_t)(x)))
+#    define htole64(x) (x)
+#    define le64toh(x) (x)
+#    define htobe64(x) (krml_byte_swap64((uint64_t)(x)))
+#    define be64toh(x) (krml_byte_swap64((uint64_t)(x)))
+#  elif __STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_BIG__
+#    define htobe32(x) (x)
+#    define be32toh(x) (x)
+#    define htole32(x) (krml_byte_swap32((uint32_t)(x)))
+#    define le32toh(x) (krml_byte_swap32((uint32_t)(x)))
+#    define htobe64(x) (x)
+#    define be64toh(x) (x)
+#    define htole64(x) (krml_byte_swap64((uint64_t)(x)))
+#    define le64toh(x) (krml_byte_swap64((uint64_t)(x)))
+#  else
+#    error "the byte order is neither little nor big endian"
+#  endif
+
 /* ... generic big-endian fallback code */
 /* ... AIX doesn't have __BYTE_ORDER__ (with XLC compiler) & is always big-endian */
 #elif (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) || defined(_AIX)
