@@ -946,7 +946,7 @@ nocturne_truncate(PyObject *module, PyObject *args, PyObject *kwargs)
         n_handle h = 0;
         r = _Py_nocturne_store_open(full, N_STORE_ACCESS_WRITE, &h);
         if (r >= 0) {
-            r = cmd_store_set_size(h, (uint64_t)length);
+            r = n_file_set_size(h, (uint64_t)length);
             n_handle_close(h);
         }
         Py_END_ALLOW_THREADS
@@ -1604,7 +1604,7 @@ relay_deliver(n_handle dst, int dst_kind, const struct n_frame *f, uint64_t fbyt
         return;
     }
     if (dst_kind == _PY_FD_CHANNEL) {
-        (void)cmd_channel_send_wait(dst, f, fbytes);
+        (void)n_channel_send_wait(dst, f, fbytes, N_CLOCK_NEVER);
         return;
     }
     if (dst_kind == _PY_FD_FILE) {
@@ -1612,10 +1612,10 @@ relay_deliver(n_handle dst, int dst_kind, const struct n_frame *f, uint64_t fbyt
             const struct n_command_text *t = n_frame_payload(f);
             if (n_frame_slice_fits(f, t->text, 1)) {
                 n_text s = n_frame_text(f, t->text);
-                if (s.byte_len > 0) (void)cmd_store_append(dst, s.utf8_ptr, s.byte_len);
+                if (s.byte_len > 0) (void)n_file_append(dst, s.utf8_ptr, s.byte_len);
                 if ((t->flags & N_COMMAND_TEXT_NO_NEWLINE) == 0) {
                     static const char nl = '\n';
-                    (void)cmd_store_append(dst, &nl, 1);
+                    (void)n_file_append(dst, &nl, 1);
                 }
             }
         }
@@ -1623,10 +1623,10 @@ relay_deliver(n_handle dst, int dst_kind, const struct n_frame *f, uint64_t fbyt
             const struct n_command_error *e = n_frame_payload(f);
             if (n_frame_slice_fits(f, e->message, 1)) {
                 n_text s = n_frame_text(f, e->message);
-                if (s.byte_len > 0) (void)cmd_store_append(dst, s.utf8_ptr, s.byte_len);
+                if (s.byte_len > 0) (void)n_file_append(dst, s.utf8_ptr, s.byte_len);
                 if (s.byte_len == 0 || s.utf8_ptr[s.byte_len - 1] != '\n') {
                     static const char nl = '\n';
-                    (void)cmd_store_append(dst, &nl, 1);
+                    (void)n_file_append(dst, &nl, 1);
                 }
             }
         }
@@ -1688,7 +1688,7 @@ in_relay_thread(void *ctx, n_handle self)
     uint8_t buf[16384];
     uint64_t off = 0;
     for (;;) {
-        n_result got = cmd_store_read_at(rel->file_h, off, buf, sizeof buf);
+        n_result got = n_file_read(rel->file_h, off, buf, sizeof buf);
         if (got <= 0) {
             break;
         }

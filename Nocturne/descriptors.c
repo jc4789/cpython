@@ -1368,7 +1368,7 @@ open_file_handle(const char *path, int flags, n_handle *out)
         return -EISDIR;
     }
     if (flags & O_TRUNC) {
-        n_result tr = cmd_store_set_size(*out, 0);
+        n_result tr = n_file_set_size(*out, 0);
         if (tr < 0) {
             n_handle_close(*out);
             *out = 0;
@@ -1870,7 +1870,7 @@ _Py_fd_read(int fd, void *buf, size_t count)
             r = (Py_ssize_t)take_pending(f, buf, count);
         }
         else if (f->kind == _PY_FD_FILE) {
-            n_result got = cmd_store_read_at(f->handle, f->position, buf, count);
+            n_result got = n_file_read(f->handle, f->position, buf, count);
             if (got > 0) {
                 f->position += (uint64_t)got;
             }
@@ -1892,14 +1892,14 @@ write_file(struct open_file *f, const char *buf, size_t count)
         return 0;
     }
     if (f->append) {
-        n_result pos = cmd_store_append(f->handle, buf, count);
+        n_result pos = n_file_append(f->handle, buf, count);
         if (pos < 0) {
             return fail(pos);
         }
         f->position = (uint64_t)pos + (uint64_t)count;
         return (Py_ssize_t)count;
     }
-    n_result done = cmd_store_write_all(f->handle, f->position, buf, count);
+    n_result done = n_file_write(f->handle, f->position, buf, count);
     if (done < 0) {
         return fail(done);
     }
@@ -2028,7 +2028,7 @@ _Py_fd_truncate(int fd, long long size)
         r = -1;
     }
     else {
-        n_result set = cmd_store_set_size(f->handle, (uint64_t)size);
+        n_result set = n_file_set_size(f->handle, (uint64_t)size);
         r = set < 0 ? fail(set) : 0;
     }
     open_file_put(f);
@@ -2044,7 +2044,7 @@ _Py_fd_sync(int fd)
     }
     int r = 0;
     if (f->kind == _PY_FD_FILE) {
-        n_result committed = cmd_store_commit(f->handle);
+        n_result committed = n_store_commit(f->handle);
         r = committed < 0 ? fail(committed) : 0;
     }
     else {
