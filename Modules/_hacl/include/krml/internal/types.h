@@ -82,9 +82,9 @@ typedef struct FStar_UInt128_uint128_s {
 } FStar_UInt128_uint128;
 #endif
 
-/* The former is defined once, here (otherwise, conflicts for test-c89. The
- * latter is for internal use. */
-typedef FStar_UInt128_uint128 FStar_UInt128_t, uint128_t;
+/* Defined once, here (otherwise, conflicts for test-c89). The internal code uses
+ * FStar_UInt128_uint128: uint128_t is a <stdint.h> name (C23 7.22.1.1). */
+typedef FStar_UInt128_uint128 FStar_UInt128_t;
 
 #include "krml/lowstar_endianness.h"
 
