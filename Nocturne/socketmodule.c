@@ -33,7 +33,6 @@
 #include <stdbit.h>
 #include <stdbool.h>
 #include <string.h>
-#include <tsuki/bytes.h>
 
 #define N_NET_IP_TEXT_MAX 64
 
@@ -2432,7 +2431,26 @@ socket_dup(PyObject *module, PyObject *object)
 }
 
 /* 網の並び（上の byte が先）とこの機械の並びの間で写す。往きと還りは同じ写し。 */
-#define NET_ORDER(x) (__STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_BIG__ ? (x) : tsuki_byte_swap(x))
+static inline uint16_t
+net_order_16(uint16_t x)
+{
+    if (__STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_BIG__) {
+        return x;
+    }
+    return (uint16_t)((uint64_t)x << 8 | (uint64_t)x >> 8);
+}
+
+static inline uint32_t
+net_order_32(uint32_t x)
+{
+    if (__STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_BIG__) {
+        return x;
+    }
+    uint64_t v = x;
+    return (uint32_t)(v << 24 | (v & 0xff00) << 8 | (v >> 8 & 0xff00) | v >> 24);
+}
+
+#define NET_ORDER(x) _Generic((x), uint16_t: net_order_16, uint32_t: net_order_32)(x)
 
 static PyObject *
 socket_ntohs(PyObject *module, PyObject *object)

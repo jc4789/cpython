@@ -11,9 +11,6 @@ extern "C" {
 #include "pycore_pythonrun.h"     // _PyOS_STACK_MARGIN_SHIFT
 #include "pycore_typedefs.h"      // _PyRuntimeState
 #include "pycore_tstate.h"
-#if defined(__tsuki__)
-#  include <tsuki/frame.h>        // tsuki_stack_address
-#endif
 
 
 // Values for PyThreadState.state. A thread must be in the "attached" state
@@ -338,14 +335,16 @@ static uintptr_t return_pointer_as_int(char* p) {
 static inline uintptr_t
 _Py_get_machine_stack_pointer(void) {
     uintptr_t result;
-#if _Py__has_builtin(__builtin_stack_address)
+#if defined(__tsuki__)
+    // A local lives in this function's frame, so its address is a stack address.
+    char here;
+    result = (uintptr_t)&here;
+#elif _Py__has_builtin(__builtin_stack_address)
     result = (uintptr_t)__builtin_stack_address();
 #elif defined(_MSC_VER) && defined(_M_ARM64)
     result = __getReg(31);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     result = (uintptr_t)_AddressOfReturnAddress();
-#elif defined(__tsuki__)
-    result = (uintptr_t)tsuki_stack_address();
 #elif defined(__aarch64__)
     __asm__ ("mov %0, sp" : "=r" (result));
 #elif defined(__x86_64__)
