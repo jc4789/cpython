@@ -1724,18 +1724,18 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
     }
     if (n_frame_is(frame, N_COMMAND_TABLE_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_table)) {
         const struct n_command_table *tbl = n_frame_payload(frame);
-        const struct n_command_column *cols = n_frame_array(frame, tbl->columns, sizeof *cols);
-        const struct n_command_cell *cells = n_frame_array(frame, tbl->cells, sizeof *cells);
-        if (cols != NULL && cells != NULL && tbl->columns.count > 0 && tbl->row_count > 0) {
+        uint64_t ncols = tbl->columns.count;
+        uint64_t nrows = ncols > 0 ? tbl->cells.count / ncols : 0;
+        if (nrows > tbl->row_count) nrows = tbl->row_count;
+        if (nrows > 0) {
             struct cmd_buf cb;
             cmd_buf_init(&cb);
-            uint64_t ncols = tbl->columns.count;
-            for (uint64_t r = 0; r < tbl->row_count; r++) {
+            for (uint64_t r = 0; r < nrows; r++) {
                 for (uint64_t c = 0; c < ncols; c++) {
+                    struct n_command_cell cell;
                     if (c > 0) cmd_buf_append_char(&cb, '\t');
-                    uint64_t idx = r * ncols + c;
-                    if (idx < tbl->cells.count && n_frame_slice_fits(frame, cells[idx].text, 1)) {
-                        n_text ct = n_frame_text(frame, cells[idx].text);
+                    if (N_FRAME_ITEM(frame, tbl->cells, r * ncols + c, &cell) && n_frame_slice_fits(frame, cell.text, 1)) {
+                        n_text ct = n_frame_text(frame, cell.text);
                         cmd_buf_append(&cb, ct.utf8_ptr, ct.byte_len);
                     }
                 }
