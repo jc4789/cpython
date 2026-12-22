@@ -199,17 +199,9 @@ _Py_nocturne_handle_type_is(n_handle h, const char *type)
 }
 
 n_result
-_Py_nocturne_cq_create(uint64_t entries, n_handle *cq_out)
+_Py_nocturne_cq_create(n_handle *cq_out)
 {
-    if (entries < 8) {
-        entries = 8;
-    }
-    N_FRAME_OF(struct n_completion_queue_create) req = {
-        n_frame_head(N_COMPLETION_QUEUE_CREATE_SCHEMA, sizeof(struct n_completion_queue_create), 0),
-        {entries, 0},
-    };
-    struct n_frames fr = {&req.head, sizeof req, NULL, 0};
-    return n_object_create(N_TEXT(N_TYPE_COMPLETION_QUEUE), _Py_nocturne_job(), &fr, cq_out);
+    return n_cq_create(_Py_nocturne_job(), 0, cq_out);
 }
 
 n_handle

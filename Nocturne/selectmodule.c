@@ -198,7 +198,7 @@ select_select(PyObject *module, PyObject *args)
         }
     }
 
-    n_result created = _Py_nocturne_cq_create((uint64_t)(distinct + 4), &cq);
+    n_result created = _Py_nocturne_cq_create(&cq);
     if (created < 0) {
         cq = 0;
         errno = (int)-created;

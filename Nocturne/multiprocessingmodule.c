@@ -858,7 +858,7 @@ mp_wait(PyObject *module, PyObject *args)
     if (read_waited(false, list, nh, hfast) < 0 || read_waited(true, list + nh, nd, dfast) < 0) {
         goto done;
     }
-    n_result created = _Py_nocturne_cq_create((uint64_t)(n + 4), &cq);
+    n_result created = _Py_nocturne_cq_create(&cq);
     if (created < 0) {
         cq = 0;
         raise_result(created);

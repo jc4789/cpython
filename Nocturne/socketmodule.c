@@ -361,7 +361,7 @@ resolve(socket_state *state, const char *name, int family, struct n_net_ip **out
 {
     uint64_t families = family == AF_INET ? N_NET_LOOKUP_IPV4 : family == AF_INET6 ? N_NET_LOOKUP_IPV6 : 0;
     n_handle cq = 0;
-    if (_Py_nocturne_cq_create(16, &cq) < 0) {
+    if (_Py_nocturne_cq_create(&cq) < 0) {
         set_gaierror(state, EAI_MEMORY);
         return -1;
     }
