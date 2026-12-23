@@ -758,7 +758,7 @@ sock_tcp_options(sock_object *s, struct n_net_tcp_options *out)
         *out = s->options;
         return 0;
     }
-    struct n_net_tcp_options_request req = {.set = NULL, .was = out};
+    struct n_net_tcp_options_request req = {.set = NULL, .was = out, .options_bytes = sizeof *out};
     n_result r = n_handle_call(h, N_TCP_OPTIONS, &req, sizeof req);
     if (r < 0) {
         set_error(r);
@@ -777,7 +777,7 @@ sock_set_tcp_options(sock_object *s, const struct n_net_tcp_options *set)
         s->options_kept = true;
         return 0;
     }
-    struct n_net_tcp_options_request req = {.set = set, .was = NULL};
+    struct n_net_tcp_options_request req = {.set = set, .was = NULL, .options_bytes = sizeof *set};
     n_result r = n_handle_call(h, N_TCP_OPTIONS, &req, sizeof req);
     if (r < 0) {
         set_error(r);
@@ -793,7 +793,8 @@ tcp_attach(sock_object *s, n_handle h)
 {
     n_result r = 0;
     if (s->options_kept) {
-        struct n_net_tcp_options_request req = {.set = &s->options, .was = NULL};
+        struct n_net_tcp_options_request req = {
+            .set = &s->options, .was = NULL, .options_bytes = sizeof s->options};
         r = n_handle_call(h, N_TCP_OPTIONS, &req, sizeof req);
     }
     if (r < 0) {
