@@ -1608,21 +1608,20 @@ relay_deliver(n_handle dst, int dst_kind, const struct n_frame *f, uint64_t fbyt
         return;
     }
     if (dst_kind == _PY_FD_FILE) {
-        if (n_frame_is(f, N_COMMAND_TEXT_SCHEMA) && f->payload_bytes >= sizeof(struct n_command_text)) {
-            const struct n_command_text *t = n_frame_payload(f);
-            if (n_frame_slice_fits(f, t->text, 1)) {
-                n_text s = n_frame_text(f, t->text);
+        struct n_command_text t;
+        struct n_command_error e;
+        n_text s;
+        if (N_FRAME_READ(f, fbytes, N_COMMAND_TEXT_SCHEMA, &t) >= 0) {
+            if (n_frame_read_text(f, t.text, &s)) {
                 if (s.byte_len > 0) (void)n_file_append(dst, s.utf8_ptr, s.byte_len);
-                if ((t->flags & N_COMMAND_TEXT_NO_NEWLINE) == 0) {
+                if ((t.flags & N_COMMAND_TEXT_NO_NEWLINE) == 0) {
                     static const char nl = '\n';
                     (void)n_file_append(dst, &nl, 1);
                 }
             }
         }
-        else if (n_frame_is(f, N_COMMAND_ERROR_SCHEMA) && f->payload_bytes >= sizeof(struct n_command_error)) {
-            const struct n_command_error *e = n_frame_payload(f);
-            if (n_frame_slice_fits(f, e->message, 1)) {
-                n_text s = n_frame_text(f, e->message);
+        else if (N_FRAME_READ(f, fbytes, N_COMMAND_ERROR_SCHEMA, &e) >= 0) {
+            if (n_frame_read_text(f, e.message, &s)) {
                 if (s.byte_len > 0) (void)n_file_append(dst, s.utf8_ptr, s.byte_len);
                 if (s.byte_len == 0 || s.utf8_ptr[s.byte_len - 1] != '\n') {
                     static const char nl = '\n';
@@ -1648,15 +1647,10 @@ out_relay_thread(void *ctx, n_handle self)
         }
         if (n_frame_fits(f, (uint64_t)r)) {
             if (!n_frame_is(f, N_COMMAND_DONE_SCHEMA)) {
-                bool is_err = false;
-                if (n_frame_is(f, N_COMMAND_ERROR_SCHEMA)) {
-                    is_err = true;
-                }
-                else if (n_frame_is(f, N_COMMAND_TEXT_SCHEMA) &&
-                         f->payload_bytes >= sizeof(struct n_command_text)) {
-                    const struct n_command_text *t = n_frame_payload(f);
-                    is_err = (t->flags & N_COMMAND_TEXT_ERROR) != 0;
-                }
+                struct n_command_text t;
+                bool is_err = n_frame_is(f, N_COMMAND_ERROR_SCHEMA) ||
+                              (N_FRAME_READ(f, (uint64_t)r, N_COMMAND_TEXT_SCHEMA, &t) >= 0 &&
+                               (t.flags & N_COMMAND_TEXT_ERROR) != 0);
                 if (is_err) {
                     relay_deliver(rel->err_h, rel->err_kind, f, (uint64_t)r, true);
                 }
@@ -1708,14 +1702,10 @@ dup_for_child(n_handle h)
     if (h <= 0) {
         return 0;
     }
-    struct n_frame *f = NULL;
+    struct n_type_answer type;
     uint64_t acc = N_ACCESS_COMMON;
-    if (cmd_handle_query(h, N_TEXT(N_QUERY_TYPE), sizeof(struct n_type_answer), &f) >= 0) {
-        if (n_frame_is(f, N_TYPE_SCHEMA)) {
-            const struct n_type_answer *a = n_frame_payload(f);
-            acc = a->access;
-        }
-        n_free(f);
+    if (N_QUERY_READ(h, N_TEXT(N_QUERY_TYPE), N_TYPE_SCHEMA, &type) >= 0) {
+        acc = type.access;
     }
     n_handle dup = 0;
     if (n_handle_duplicate(h, acc, &dup) < 0) {
@@ -2014,18 +2004,7 @@ enum wait_outcome {
 static n_result
 query_process_end(n_handle proc, struct n_process_end *out)
 {
-    struct n_frame *f = NULL;
-    n_result r = cmd_handle_query(proc, N_TEXT(N_PROCESS_QUERY_END), sizeof(struct n_process_end), &f);
-    if (r < 0) {
-        return r;
-    }
-    if (!n_frame_is(f, N_PROCESS_END_SCHEMA)) {
-        n_free(f);
-        return -N_ERR_CORRUPT;
-    }
-    memcpy(out, n_frame_payload(f), sizeof *out);
-    n_free(f);
-    return 0;
+    return N_QUERY_READ(proc, N_TEXT(N_PROCESS_QUERY_END), N_PROCESS_END_SCHEMA, out);
 }
 
 static enum wait_outcome
@@ -2059,17 +2038,11 @@ wait_app(n_handle proc, uint64_t deadline, struct n_process_end *end, n_result *
 static uint64_t
 query_process_number(n_handle proc)
 {
-    struct n_frame *f = NULL;
-    if (cmd_handle_query(proc, N_TEXT(N_PROCESS_QUERY_INFO), sizeof(struct n_process_info), &f) < 0) {
+    struct n_process_info info;
+    if (N_QUERY_READ(proc, N_TEXT(N_PROCESS_QUERY_INFO), N_PROCESS_INFO_SCHEMA, &info) < 0) {
         return 0;
     }
-    uint64_t num = 0;
-    if (n_frame_is(f, N_PROCESS_INFO_SCHEMA)) {
-        const struct n_process_info *info = n_frame_payload(f);
-        num = info->number;
-    }
-    n_free(f);
-    return num;
+    return info.number;
 }
 
 static PyObject *
@@ -2554,17 +2527,12 @@ nocturne__temp_folder(PyObject *module, PyObject *Py_UNUSED(ignored))
 static PyObject *
 nocturne_cpu_count(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
-    struct n_frame *f = NULL;
+    struct n_job_cpus c;
     n_handle job = _Py_nocturne_job();
-    if (job <= 0 || cmd_handle_query(job, N_TEXT(N_JOB_QUERY_CPUS), sizeof(struct n_job_cpus), &f) < 0) {
+    if (job <= 0 || N_QUERY_READ(job, N_TEXT(N_JOB_QUERY_CPUS), N_JOB_CPUS_SCHEMA, &c) < 0) {
         Py_RETURN_NONE;
     }
-    uint64_t cpus = 0;
-    if (n_frame_is(f, N_JOB_CPUS_SCHEMA)) {
-        const struct n_job_cpus *c = n_frame_payload(f);
-        cpus = c->usable ? c->usable : c->online;
-    }
-    n_free(f);
+    uint64_t cpus = c.usable ? c.usable : c.online;
     if (cpus == 0) {
         Py_RETURN_NONE;
     }
