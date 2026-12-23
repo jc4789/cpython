@@ -722,29 +722,20 @@ mp_channel_receive(PyObject *module, PyObject *args)
             Py_DECREF(hobj);
         }
 
-        const void *bytes_ptr = NULL;
-        uint64_t bytes_len = 0;
-        if (n_frame_is(frame, _PY_MP_MSG_SCHEMA) && frame->payload_bytes >= sizeof(struct mp_msg_payload)) {
-            const struct mp_msg_payload *p = n_frame_payload(frame);
-            if (n_frame_slice_fits(frame, p->data, 1)) {
-                n_text t = n_frame_text(frame, p->data);
-                bytes_ptr = t.utf8_ptr;
-                bytes_len = t.byte_len;
-            }
+        struct mp_msg_payload p;
+        struct n_command_text t;
+        n_text s = {0};
+        if (N_FRAME_READ(frame, (uint64_t)r, _PY_MP_MSG_SCHEMA, &p) >= 0) {
+            (void)n_frame_read_text(frame, p.data, &s);
         }
-        else if (n_frame_is(frame, N_COMMAND_TEXT_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_text)) {
-            const struct n_command_text *t = n_frame_payload(frame);
-            if (n_frame_slice_fits(frame, t->text, 1)) {
-                n_text s = n_frame_text(frame, t->text);
-                bytes_ptr = s.utf8_ptr;
-                bytes_len = s.byte_len;
-            }
+        else if (N_FRAME_READ(frame, (uint64_t)r, N_COMMAND_TEXT_SCHEMA, &t) >= 0) {
+            (void)n_frame_read_text(frame, t.text, &s);
         }
-        if ((Py_ssize_t)bytes_len > maxsize) {
+        if ((Py_ssize_t)s.byte_len > maxsize) {
             n_free(frame);
             return Py_BuildValue("(ON)", Py_None, carried);
         }
-        PyObject *data = PyBytes_FromStringAndSize((const char *)bytes_ptr, (Py_ssize_t)bytes_len);
+        PyObject *data = PyBytes_FromStringAndSize((const char *)s.utf8_ptr, (Py_ssize_t)s.byte_len);
         n_free(frame);
         if (data == NULL) {
             for (Py_ssize_t j = 0; j < PyList_GET_SIZE(carried); j++) {

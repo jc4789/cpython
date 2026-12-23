@@ -186,12 +186,6 @@ dup_cstr(const char *s, size_t len)
     return p;
 }
 
-n_result
-_Py_nocturne_handle_query(n_handle h, n_text name, uint64_t min_payload, struct n_frame **out)
-{
-    return cmd_handle_query(h, name, min_payload, out);
-}
-
 bool
 _Py_nocturne_handle_type_is(n_handle h, const char *type)
 {
@@ -294,8 +288,8 @@ _Py_nocturne_program_path(char out[_PY_PATH_MAX])
     const char *leaf = "python.NOS";
     char found_name[256] = {0};
     struct n_frame *f = NULL;
-    if (sf->process > 0 &&
-        cmd_handle_query(sf->process, N_TEXT(N_PROCESS_QUERY_IMAGES), sizeof(struct n_process_image), &f) >= 0) {
+    uint64_t bytes = 0;
+    if (sf->process > 0 && n_handle_query_all(sf->process, N_TEXT(N_PROCESS_QUERY_IMAGES), &f, &bytes) >= 0) {
         if (n_frame_is(f, N_PROCESS_IMAGES_SCHEMA)) {
             uint64_t count = f->payload_bytes / sizeof(struct n_process_image);
             const struct n_process_image *imgs = n_frame_payload(f);
@@ -332,10 +326,9 @@ _Py_nocturne_program_path(char out[_PY_PATH_MAX])
 }
 
 static void
-bootstrap_from_py_start(const struct n_startup_frame *sf)
+bootstrap_from_py_start(const struct n_startup_frame *sf, const struct _py_start_frame *s)
 {
     const struct n_frame *f = sf->frame;
-    const struct _py_start_frame *s = n_frame_payload(f);
     proc_ctx.ctx.sf = sf;
     proc_ctx.ctx.flags = s->flags;
     proc_ctx.ctx.cwd = cmd_attached(sf, s->cwd);
@@ -417,10 +410,10 @@ _Py_nocturne_bootstrap(const struct n_startup_frame *sf, int *out_argc, char ***
         return;
     }
     proc_ctx.initialized = true;
-    if (sf != NULL && sf->frame != NULL && n_frame_fits(sf->frame, sf->frame_bytes) &&
-        n_frame_is(sf->frame, _PY_START_SCHEMA) &&
-        sf->frame->payload_bytes >= sizeof(struct _py_start_frame)) {
-        bootstrap_from_py_start(sf);
+    struct _py_start_frame start;
+    if (sf != NULL && sf->frame != NULL &&
+        N_FRAME_READ(sf->frame, sf->frame_bytes, _PY_START_SCHEMA, &start) >= 0) {
+        bootstrap_from_py_start(sf, &start);
     }
     else {
         (void)cmd_init(&proc_ctx.ctx, sf);
@@ -803,13 +796,13 @@ try_program_stem(const char *stem, char out[_PY_PATH_MAX])
                                 alignas(8) uint8_t dbuf[4096];
                                 n_result dr = n_declaration_read(img, 0, (struct n_frame *)dbuf, sizeof dbuf);
                                 n_handle_close(img);
-                                if (dr > 0 && n_frame_fits((const struct n_frame *)dbuf, (uint64_t)dr)) {
-                                    const struct n_frame *df = (const struct n_frame *)dbuf;
+                                const struct n_frame *df = (const struct n_frame *)dbuf;
+                                struct n_declaration decl;
+                                if (dr > 0 && N_FRAME_READ(df, (uint64_t)dr, N_DECLARATION_SCHEMA, &decl) >= 0) {
                                     n_result ctab = n_declaration_find(df, 0, N_TEXT("command"));
                                     n_result sub = ctab >= 0 ? n_declaration_find(df, (uint64_t)ctab, ntext_cstr(stem)) : -1;
                                     if (sub >= 0) {
-                                        const struct n_declaration *decl = n_frame_payload(df);
-                                        const struct n_declaration_value *vals = n_frame_array(df, decl->values, sizeof *vals);
+                                        const struct n_declaration_value *vals = n_frame_array(df, decl.values, sizeof *vals);
                                         n_result im = n_declaration_find(df, (uint64_t)sub, N_TEXT("image"));
                                         const char *chosen = items[j].name;
                                         char img_name[256] = {0};
@@ -1031,9 +1024,8 @@ _Py_nocturne_handle_ready_now(n_handle h, int kind, uint64_t interest)
         else if (_Py_nocturne_handle_type_is(h, N_TYPE_UDP)) kind = _PY_FD_UDP;
         else if (_Py_nocturne_handle_type_is(h, N_TYPE_PROCESS)) {
             if (interest & N_PROCESS_ENDED) {
-                struct n_frame *f = NULL;
-                if (cmd_handle_query(h, N_TEXT(N_PROCESS_QUERY_END), sizeof(struct n_process_end), &f) >= 0) {
-                    n_free(f);
+                struct n_process_end end;
+                if (N_QUERY_READ(h, N_TEXT(N_PROCESS_QUERY_END), N_PROCESS_END_SCHEMA, &end) >= 0) {
                     return N_PROCESS_ENDED;
                 }
             }
@@ -1217,14 +1209,10 @@ duplicate_same_access(n_handle h)
     if (h <= 0) {
         return 0;
     }
-    struct n_frame *f = NULL;
+    struct n_type_answer type;
     uint64_t access = N_ACCESS_COMMON;
-    if (cmd_handle_query(h, N_TEXT(N_QUERY_TYPE), sizeof(struct n_type_answer), &f) >= 0) {
-        if (n_frame_is(f, N_TYPE_SCHEMA)) {
-            const struct n_type_answer *a = n_frame_payload(f);
-            access = a->access;
-        }
-        n_free(f);
+    if (N_QUERY_READ(h, N_TEXT(N_QUERY_TYPE), N_TYPE_SCHEMA, &type) >= 0) {
+        access = type.access;
     }
     n_handle dup = 0;
     if (n_handle_duplicate(h, access, &dup) < 0) {
@@ -1651,19 +1639,22 @@ read_socket(struct open_file *f, char *buf, size_t count)
     }
 }
 
-/* N_COMMAND_*_SCHEMA のフレームをバイト列へ展開する。 */
+/* N_COMMAND_*_SCHEMA のフレーム（bytes バイト）をバイト列へ展開する。 */
 static bool
-extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_len)
+extract_command_frame(const struct n_frame *frame, uint64_t bytes, char **out_buf, size_t *out_len)
 {
+    struct n_command_text t;
+    struct n_command_error e;
+    struct n_command_input in;
+    struct n_command_table tbl;
+    n_text s;
     *out_buf = NULL;
     *out_len = 0;
-    if (n_frame_is(frame, N_COMMAND_TEXT_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_text)) {
-        const struct n_command_text *t = n_frame_payload(frame);
-        if (!n_frame_slice_fits(frame, t->text, 1)) {
+    if (N_FRAME_READ(frame, bytes, N_COMMAND_TEXT_SCHEMA, &t) >= 0) {
+        if (!n_frame_read_text(frame, t.text, &s)) {
             return true;
         }
-        n_text s = n_frame_text(frame, t->text);
-        bool add_nl = (t->flags & N_COMMAND_TEXT_NO_NEWLINE) == 0;
+        bool add_nl = (t.flags & N_COMMAND_TEXT_NO_NEWLINE) == 0;
         size_t total = (size_t)s.byte_len + (add_nl ? 1 : 0);
         if (total == 0) {
             return true;
@@ -1678,12 +1669,10 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
         *out_len = total;
         return true;
     }
-    if (n_frame_is(frame, N_COMMAND_ERROR_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_error)) {
-        const struct n_command_error *e = n_frame_payload(frame);
-        if (!n_frame_slice_fits(frame, e->message, 1)) {
+    if (N_FRAME_READ(frame, bytes, N_COMMAND_ERROR_SCHEMA, &e) >= 0) {
+        if (!n_frame_read_text(frame, e.message, &s)) {
             return true;
         }
-        n_text s = n_frame_text(frame, e->message);
         bool add_nl = s.byte_len == 0 || s.utf8_ptr[s.byte_len - 1] != '\n';
         size_t total = (size_t)s.byte_len + (add_nl ? 1 : 0);
         char *m = PyMem_RawMalloc(total);
@@ -1696,12 +1685,10 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
         *out_len = total;
         return true;
     }
-    if (n_frame_is(frame, N_COMMAND_INPUT_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_input)) {
-        const struct n_command_input *in = n_frame_payload(frame);
-        if (!n_frame_slice_fits(frame, in->line, 1)) {
+    if (N_FRAME_READ(frame, bytes, N_COMMAND_INPUT_SCHEMA, &in) >= 0) {
+        if (!n_frame_read_text(frame, in.line, &s)) {
             return true;
         }
-        n_text s = n_frame_text(frame, in->line);
         bool add_nl = s.byte_len == 0 || s.utf8_ptr[s.byte_len - 1] != '\n';
         size_t total = (size_t)s.byte_len + (add_nl ? 1 : 0);
         char *m = PyMem_RawMalloc(total);
@@ -1714,11 +1701,10 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
         *out_len = total;
         return true;
     }
-    if (n_frame_is(frame, N_COMMAND_TABLE_SCHEMA) && frame->payload_bytes >= sizeof(struct n_command_table)) {
-        const struct n_command_table *tbl = n_frame_payload(frame);
-        uint64_t ncols = tbl->columns.count;
-        uint64_t nrows = ncols > 0 ? tbl->cells.count / ncols : 0;
-        if (nrows > tbl->row_count) nrows = tbl->row_count;
+    if (N_FRAME_READ(frame, bytes, N_COMMAND_TABLE_SCHEMA, &tbl) >= 0) {
+        uint64_t ncols = tbl.columns.count;
+        uint64_t nrows = ncols > 0 ? tbl.cells.count / ncols : 0;
+        if (nrows > tbl.row_count) nrows = tbl.row_count;
         if (nrows > 0) {
             struct cmd_buf cb;
             cmd_buf_init(&cb);
@@ -1726,7 +1712,7 @@ extract_command_frame(const struct n_frame *frame, char **out_buf, size_t *out_l
                 for (uint64_t c = 0; c < ncols; c++) {
                     struct n_command_cell cell;
                     if (c > 0) cmd_buf_append_char(&cb, '\t');
-                    if (N_FRAME_ITEM(frame, tbl->cells, r * ncols + c, &cell) && n_frame_slice_fits(frame, cell.text, 1)) {
+                    if (N_FRAME_ITEM(frame, tbl.cells, r * ncols + c, &cell) && n_frame_slice_fits(frame, cell.text, 1)) {
                         n_text ct = n_frame_text(frame, cell.text);
                         cmd_buf_append(&cb, ct.utf8_ptr, ct.byte_len);
                     }
@@ -1786,7 +1772,7 @@ read_channel(struct open_file *f, char *buf, size_t count)
         }
         char *msg = NULL;
         size_t mlen = 0;
-        bool ok = extract_command_frame(frame, &msg, &mlen);
+        bool ok = extract_command_frame(frame, (uint64_t)r, &msg, &mlen);
         n_frame_close(frame, (uint64_t)r);
         if (!ok) {
             n_free(frame);

@@ -29,14 +29,13 @@ static PyObject *
 link_failure_text(const char *pathname, n_result r, const struct n_frame *frame, uint64_t bytes)
 {
     char why[512];
-    if (frame != NULL && bytes >= sizeof(struct n_frame) &&
-        n_frame_fits(frame, bytes) && n_frame_is(frame, N_LINK_FAILURE_SCHEMA) &&
-        frame->payload_bytes >= sizeof(struct n_link_failure)) {
-        const struct n_link_failure *f = n_frame_payload(frame);
-        n_text lib = n_frame_slice_fits(frame, f->library, 1) ? n_frame_text(frame, f->library) : (n_text){0};
-        n_text sym = n_frame_slice_fits(frame, f->symbol, 1) ? n_frame_text(frame, f->symbol) : (n_text){0};
+    struct n_link_failure f;
+    if (frame != NULL && N_FRAME_READ(frame, bytes, N_LINK_FAILURE_SCHEMA, &f) >= 0) {
+        n_text lib, sym;
+        (void)n_frame_read_text(frame, f.library, &lib);
+        (void)n_frame_read_text(frame, f.symbol, &sym);
         const char *reason_str = "動的リンクに失敗しました";
-        switch (f->reason) {
+        switch (f.reason) {
         case N_LINK_LIBRARY: reason_str = "依存ライブラリーが見つかりません"; break;
         case N_LINK_SYMBOL: reason_str = "必要なシンボルが見つかりません"; break;
         case N_LINK_SHAPE: reason_str = "シンボルの形が一致しません"; break;

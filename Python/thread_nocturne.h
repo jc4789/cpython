@@ -40,20 +40,11 @@ nocturne_box_put(struct nocturne_thread_box *box)
 static uint64_t
 nocturne_query_thread_number(n_handle th)
 {
-    if (th <= 0) {
+    struct n_thread_info info;
+    if (th <= 0 || N_QUERY_READ(th, N_TEXT(N_THREAD_QUERY_INFO), N_THREAD_INFO_SCHEMA, &info) < 0) {
         return 0;
     }
-    struct n_frame *f = NULL;
-    if (_Py_nocturne_handle_query(th, N_TEXT(N_THREAD_QUERY_INFO), sizeof(struct n_thread_info), &f) < 0) {
-        return 0;
-    }
-    uint64_t number = 0;
-    if (n_frame_is(f, N_THREAD_INFO_SCHEMA)) {
-        const struct n_thread_info *info = n_frame_payload(f);
-        number = info->number;
-    }
-    n_free(f);
-    return number;
+    return info.number;
 }
 
 static void
@@ -72,16 +63,10 @@ nocturne_thread_trampoline(void *context, n_handle self)
 static void
 PyThread__init_thread(void)
 {
-    struct n_frame *f = NULL;
-    if (_Py_nocturne_handle_query(n_thread_self(), N_TEXT(N_THREAD_QUERY_STACK),
-                                  sizeof(struct n_thread_stack), &f) >= 0) {
-        if (n_frame_is(f, N_THREAD_STACK_SCHEMA)) {
-            const struct n_thread_stack *st = n_frame_payload(f);
-            if (st->bytes > 0) {
-                nocturne_default_stack = (size_t)st->bytes;
-            }
-        }
-        n_free(f);
+    struct n_thread_stack st;
+    if (N_QUERY_READ(n_thread_self(), N_TEXT(N_THREAD_QUERY_STACK), N_THREAD_STACK_SCHEMA, &st) >= 0 &&
+        st.bytes > 0) {
+        nocturne_default_stack = (size_t)st.bytes;
     }
 }
 
