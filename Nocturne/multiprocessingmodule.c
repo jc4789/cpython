@@ -60,7 +60,7 @@ static n_result
 section_create_memory(uint64_t bytes, n_handle *out)
 {
     N_FRAME_OF(struct n_section_create) req = {
-        n_frame_head(N_SECTION_CREATE_SCHEMA, sizeof(struct n_section_create), 0),
+        n_frame_head(N_SECTION_CREATE_SCHEMA, sizeof(struct n_section_create), sizeof(struct n_section_create), 0),
         {
             .kind = N_SECTION_MEMORY,
             .bytes = bytes,
