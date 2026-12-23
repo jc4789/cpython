@@ -92,7 +92,7 @@ extern n_result _Py_nocturne_certificates_folder(char out[_PY_PATH_MAX]);
 /* ---- 汎用 NFrame / 完了キュー / エッジ通知対応の現在状態確認 ---- */
 extern n_result _Py_nocturne_handle_query(n_handle h, n_text name, uint64_t min_payload, struct n_frame **out);
 extern bool _Py_nocturne_handle_type_is(n_handle h, const char *type);
-extern n_result _Py_nocturne_cq_create(uint64_t entries, n_handle *cq_out);
+extern n_result _Py_nocturne_cq_create(n_handle *cq_out);
 extern uint64_t _Py_nocturne_handle_ready_now(n_handle h, int kind, uint64_t interest);
 extern n_result _Py_nocturne_channel_send_text(n_handle ch, const void *buf, size_t len, bool is_error);
 extern n_result _Py_nocturne_tcp_recv_until(n_handle h, void *buf, size_t len, uint64_t deadline);

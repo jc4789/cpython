@@ -385,7 +385,7 @@ nocturne_interrupts_start(void)
     }
     n_handle job = _Py_nocturne_job();
     n_handle cq = 0, sig_ev = 0, wake_ev = 0;
-    if (_Py_nocturne_cq_create(16, &cq) < 0) {
+    if (_Py_nocturne_cq_create(&cq) < 0) {
         return;
     }
     if (n_object_create(N_TEXT(N_TYPE_EVENT), job, NULL, &sig_ev) < 0 ||
@@ -2305,7 +2305,7 @@ _PyOS_NocturneWait(n_handle h, uint64_t interest, const volatile uint64_t *addre
         if (h > 0) {
             assert(address == NULL);
             n_handle cq = 0;
-            if (_Py_nocturne_cq_create(8, &cq) < 0) {
+            if (_Py_nocturne_cq_create(&cq) < 0) {
                 return 1;
             }
             n_result r = n_handle_watch(h, interest, cq, 1);
@@ -2362,7 +2362,7 @@ _PyOS_NocturneWait(n_handle h, uint64_t interest, const volatile uint64_t *addre
     /* ハンドル待ち・純スリープ：主スレッドの completion_queue + sigint_event で同時監視 */
     if (nocturne_sigint.main_cq <= 0) {
         n_handle created = 0;
-        if (_Py_nocturne_cq_create(16, &created) < 0) {
+        if (_Py_nocturne_cq_create(&created) < 0) {
             return 1;
         }
         nocturne_sigint.main_cq = created;
